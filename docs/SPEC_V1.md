@@ -1,17 +1,18 @@
-# Especificación v1 — Ávila Ledger (`avila-ledger`)
+# Especificación v1.1 — Ávila Ledger (`avila-ledger`)
 
 > Documento vivo de arquitectura y reglas de negocio para el Sistema Contable, Tesorería, Inventario y Facturación (**Lomas del Ávila**).
 
 ---
 
-## 1. Alcance de la Versión 1 (v1) y Roadmap v2
+## 1. Alcance de la Versión 1.1 (v1.1) y Roadmap v2
 
-* **v1 (Entrega actual):**
+* **v1 / v1.1 (Entrega actual):**
   1. Autenticación privada sin contraseña mediante **Magic Link** (`ADMIN_EMAIL` vía `.env`).
   2. **Tesorería estilo ZendroxTech** con gráfico Donut (**Capital vs. Ganancia** en USD BCV), equivalentes en **Bolívares (Bs.)**, **Euros (€)** y **USDT**, **3 billeteras reales** (`Banco Bs.`, `Efectivo Bs.`, `Efectivo USD`) e historial de Libro Diario.
   3. **Motor de Tasas BCV & USDT:** scraping oficial de `bcv.org.ve` (capturando la tasa del lunes durante sábados/domingos vía `fecha_valor_bcv`), respaldo con `ve.dolarapi.com`, referencia **USDT** vía Binance P2P y edición manual.
-  4. **Facturero POS Rápido:** ventas al contado con registro manual exacto del monto recibido (sobrepagos y redondeos) y cuentas acumuladas de vecinos (**"Fiados"**) con descuento inmediato de stock.
-  5. **Inventario y Publicidad WhatsApp:** productos con precio fijo por presentación/marca, variantes por sabor con emojis, reposición desde Tesorería o carga directa, generador automático de anuncios sin sabores agotados y gestión de múltiples perfiles de **Pago Móvil**.
+  4. **Facturero Unificado (v1.1):** un solo flujo ágil para armar el pedido, elegir el destinatario (vecino guardado, registro rápido inline o **Cliente eventual / Venta rápida**) y seleccionar el perfil de **Pago Móvil** sin pedir referencia adelantada. El botón **Generar Factura** descuenta el stock de inmediato, abre la cuenta en **Por Cobrar / Fiados** y muestra el recibo WhatsApp listo con botón directo **"✅ Registrar Pago ahora"**.
+  5. **Pagos Mixtos Multi-Billetera (v1.1):** un mismo cobro admite múltiples billeteras (por ejemplo `Efectivo USD` + `Banco Bs.`), sumando 1:1 cada moneda nativa a su billetera, calculando el faltante sugerido en vivo y aplicando **Capital-First** sobre el total combinado en USD con asientos auditables en Libro Diario.
+  6. **Inventario Completo y Publicidad WhatsApp (v1.1):** creación, edición y **borrado lógico (`activo = False`)** de productos y sabores sin alterar el historial contable; toggle `WS` visible únicamente en productos publicitables; distinción clara entre ajuste rápido de **conteo físico** (`-` / `+`, sin mover dinero) y **Comprar / Surtir** lotes (con descuento opcional en Tesorería); generador automático de anuncios sin sabores agotados y gestión de múltiples perfiles de **Pago Móvil**.
 * **v2 (Planificado):**
   * Catálogo público de solo lectura (`/catalogo`) para consulta de clientes con precios y sabores disponibles en tiempo real.
 
@@ -20,20 +21,26 @@
 ## 2. Reglas Contables e Invariantes
 
 1. **Invarianza 1:1 en Bolívares:** Los saldos de `Banco Bs.` y `Efectivo Bs.` solo cambian por transacciones reales registradas manualmente. Ante devaluación o variación de tasa BCV, `10.000,00 Bs.` siguen siendo `10.000,00 Bs.`; cambia únicamente su equivalente en `USD`, `EUR` y `USDT`.
-2. **Regla Capital-First (Ganancia Nunca Negativa):**
-   * En ventas al contado y cobros de fiados, el ingreso en moneda nativa se convierte a USD a la tasa BCV del día del pago y cubre primero el costo pendiente (`impacto_capital = min(ingreso_usd, capital_pendiente_usd)`).
+2. **Regla Capital-First (Ganancia Nunca Negativa) — Individual y Pagos Mixtos:**
+   * En cada cobro (de una sola billetera o **pago mixto** con varias billeteras vía `pagos: List[PagoLineaInput]`), cada línea se acredita 1:1 en la moneda nativa de su billetera y se convierte a USD a la tasa BCV vigente del día del pago.
+   * La validación y segregación **Capital-First** se evalúan sobre el **total equivalente en USD** sumado de todas las líneas (`impacto_capital = min(ingreso_total_usd, capital_pendiente_usd)`).
    * Todo excedente (incluyendo pagos de más como `2.000 Bs.` por `1.852 Bs.`) o ajuste por redondeo (`1.970 Bs.` por `1.975 Bs.`) afecta exclusivamente a `impacto_ganancia`.
-   * En liquidaciones totales, el sistema bloquea cobros que no cubran el costo de capital para impedir ganancia negativa.
+   * En liquidaciones totales, el sistema bloquea cobros cuya suma en USD no cubra el costo de capital pendiente para impedir ganancia negativa.
+   * En pagos mixtos, el capital recuperado se reparte secuencialmente en asientos individuales por billetera en `TransaccionLibroDiario` manteniendo suma exacta al centavo.
 3. **Protección del Capital ante Devaluación:** En el balance global, la liquidez real consolidada en USD cubre primero el capital acumulado (`min(capital_nominal, liquidez_total_usd)`) y el resto representa la ganancia líquida real en USD.
 4. **Hielo con Costo Cero:** Las bolsas de hielo congeladas en casa tienen `costo_unitario_usd = 0.00`, por lo que el 100% de su ingreso entra a Ganancia; compras puntuales de bolsas o insumos se registran como `gasto_operativo` o `compra_inventario`.
+5. **Bloqueos Transaccionales Seguros en PostgreSQL 16 (v1.1):** Toda consulta con carga ansiosa (`joinedload`) y bloqueo de fila especifica explícitamente la tabla principal (`.with_for_update(of=models.<ModeloPrincipal>)`) para cumplir con PostgreSQL 16 sin errores sobre `LEFT OUTER JOIN`.
 
 ---
 
-## 3. Flujo de Inventario, Fiados y WhatsApp
+## 3. Flujo de Inventario, Facturación Unificada, Fiados y WhatsApp
 
-* **Descuento Inmediato:** Al entregar un producto (tanto de contado como fiado), `stock_actual` disminuye al instante y los sabores en `0` dejan de aparecer en la publicidad de WhatsApp.
-* **Deudas Consolidadas por Vecino:** Cada vecino mantiene como máximo una cuenta abierta. Consumos de distintos días se anexan a esa misma cuenta con su fecha y precio en USD, recalculándose en Bs. a la tasa BCV del día en que el vecino paga.
-* **Facturero Multi-Pago Móvil:** Cada factura consolida todos los ítems pendientes, permite elegir el perfil de Pago Móvil configurado y ofrece botones de **Copiar** y **Compartir por WhatsApp**.
+* **Descuento Inmediato y Borrado Lógico:** Al generar una factura, `stock_actual` disminuye al instante y los sabores en `0` dejan de aparecer en la publicidad de WhatsApp. Eliminar un producto o sabor aplica `activo = False` para preservar referencias históricas en `DetalleCuentaVecino`.
+* **Conteo Físico vs. Comprar / Surtir:** Los botones `-` / `+` realizan ajustes rápidos de conteo físico sin afectar Tesorería; **Comprar / Surtir** suma lotes al inventario y opcionalmente registra el egreso (`compra_inventario`) desde una billetera real.
+* **Cuentas Consolidadas vs. Clientes Eventuales:**
+  * Cada vecino guardado mantiene como máximo una cuenta abierta: consumos de distintos días se anexan a esa misma cuenta con su fecha y precio en USD, recalculándose en Bs. a la tasa BCV del día del pago.
+  * Cada factura marcada como **Cliente eventual / Venta rápida** crea una cuenta pendiente independiente (`etiqueta_cliente`) que puede liquidarse al instante desde el modal de recibo (**"✅ Registrar Pago ahora"**) o quedar pendiente en **Por Cobrar / Fiados**.
+* **Facturero Multi-Pago Móvil:** Cada factura permite elegir el perfil de Pago Móvil configurado y ofrece botones de **Copiar Recibo**, **Enviar por WhatsApp** y **Registrar Pago ahora**.
 
 ---
 
