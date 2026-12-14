@@ -1,7 +1,8 @@
-import React, { useMemo, useState } from "react";
-import { CheckCircle2, Minus, Plus, Receipt, ShoppingBag, Trash2, UserPlus } from "lucide-react";
+import React, { useEffect, useMemo, useState } from "react";
+import { Minus, Plus, Receipt, ShoppingBag, Trash2, User, UserPlus, Zap } from "lucide-react";
 import ModalReciboWhatsApp from "./ModalReciboWhatsApp";
-import { formatBs, formatUsd } from "../api";
+import ModalCobrarCuenta from "./ModalCobrarCuenta";
+import { apiRequest, formatBs, formatUsd } from "../api";
 
 export default function TabFactureroPOS({
   productos,
@@ -9,29 +10,42 @@ export default function TabFactureroPOS({
   vecinos,
   pagosMoviles,
   tasaUsdBcv,
-  onRegistrarVentaContado,
-  onAgregarFiado,
+  preselectedVecinoId,
+  onClearPreselectedVecino,
+  onGenerarFactura,
   onCrearVecino,
+  onPagarFiado,
   loading
 }) {
   const [catFiltro, setCatFiltro] = useState("todas");
   const [carrito, setCarrito] = useState([]);
-  const [modo, setModo] = useState("contado"); // 'contado' | 'fiado'
 
-  const defaultCuenta = cuentas.find((c) => c.tipo === "banco_ves") || cuentas[0];
-  const defaultPm = pagosMoviles.find((p) => p.es_predeterminado) || pagosMoviles[0];
-
-  const [idCuenta, setIdCuenta] = useState(defaultCuenta ? String(defaultCuenta.id) : "");
-  const [idPagoMovil, setIdPagoMovil] = useState(defaultPm ? String(defaultPm.id) : "");
-  const [montoRecibido, setMontoRecibido] = useState("");
-  const [clienteNombre, setClienteNombre] = useState("");
-  const [referenciaPago, setReferenciaPago] = useState("");
-
+  // Flujo unificado: vecino guardado o cliente eventual / venta rápida
+  const [tipoCliente, setTipoCliente] = useState("eventual"); // 'eventual' | 'vecino'
+  const [clienteEventualNombre, setClienteEventualNombre] = useState("");
   const [idVecino, setIdVecino] = useState("");
   const [nuevoVecinoOpen, setNuevoVecinoOpen] = useState(false);
   const [nuevoVecino, setNuevoVecino] = useState({ nombre: "", telefono: "", casa_apto: "" });
 
+  const defaultPm = pagosMoviles.find((p) => p.es_predeterminado) || pagosMoviles[0];
+  const [idPagoMovil, setIdPagoMovil] = useState(defaultPm ? String(defaultPm.id) : "");
+
   const [reciboModal, setReciboModal] = useState(null);
+  const [cuentaACobrar, setCuentaACobrar] = useState(null);
+
+  useEffect(() => {
+    if (!idPagoMovil && defaultPm) {
+      setIdPagoMovil(String(defaultPm.id));
+    }
+  }, [defaultPm, idPagoMovil]);
+
+  useEffect(() => {
+    if (preselectedVecinoId) {
+      setTipoCliente("vecino");
+      setIdVecino(String(preselectedVecinoId));
+      onClearPreselectedVecino?.();
+    }
+  }, [preselectedVecinoId, onClearPreselectedVecino]);
 
   const productosFiltrados = useMemo(() => {
     return productos.filter((p) => catFiltro === "todas" || p.categoria === catFiltro);
@@ -79,56 +93,48 @@ export default function TabFactureroPOS({
   };
 
   const subtotalUsd = carrito.reduce((acc, it) => acc + it.precio_usd * it.cantidad, 0);
-  const costoTotalUsd = carrito.reduce((acc, it) => acc + it.costo_usd * it.cantidad, 0);
   const totalBsEsperado = subtotalUsd * Number(tasaUsdBcv || 1);
 
-  const cuentaSel = cuentas.find((c) => String(c.id) === String(idCuenta)) || defaultCuenta;
-  const montoIngresado = montoRecibido
-    ? parseFloat(montoRecibido)
-    : cuentaSel?.moneda === "USD"
-    ? subtotalUsd
-    : totalBsEsperado;
-  const ingresoUsdEst =
-    cuentaSel?.moneda === "USD" ? montoIngresado : montoIngresado / Number(tasaUsdBcv || 1);
-  const gananciaEst = ingresoUsdEst - costoTotalUsd;
+  const cargarReciboParaCuenta = async (cuenta, pmId) => {
+    const query = pmId ? `?id_pago_movil=${pmId}` : "";
+    const factura = await apiRequest(`/api/admin/fiados/${cuenta.id}/factura${query}`);
+    setReciboModal({
+      ...factura,
+      cuenta,
+      selectedPmId: pmId ? Number(pmId) : null
+    });
+  };
 
-  const handleConfirmar = async (e) => {
+  const handleGenerarFactura = async (e) => {
     e.preventDefault();
     if (carrito.length === 0) return;
+    if (tipoCliente === "vecino" && !idVecino) return;
 
     const itemsPayload = carrito.map((c) => ({
       id_sabor_variante: c.id_sabor,
       cantidad: c.cantidad
     }));
 
-    if (modo === "contado") {
-      const resp = await onRegistrarVentaContado({
-        items: itemsPayload,
-        id_cuenta_destino: Number(cuentaSel.id),
-        monto_recibido_nativo: montoRecibido ? parseFloat(montoRecibido) : null,
-        id_pago_movil: idPagoMovil ? Number(idPagoMovil) : null,
-        cliente_nombre: clienteNombre.trim() || null,
-        referencia_pago: referenciaPago.trim() || null
-      });
-      if (resp) {
-        setCarrito([]);
-        setMontoRecibido("");
-        setClienteNombre("");
-        setReferenciaPago("");
-        setReciboModal({
-          titulo: `Recibo ${resp.numero_recibo}`,
-          mensaje: resp.texto_recibo_whatsapp
-        });
+    const payload =
+      tipoCliente === "eventual"
+        ? {
+            es_cliente_eventual: true,
+            cliente_eventual_nombre: clienteEventualNombre.trim() || null,
+            items: itemsPayload
+          }
+        : {
+            id_vecino: Number(idVecino),
+            es_cliente_eventual: false,
+            items: itemsPayload
+          };
+
+    const cuentaCreada = await onGenerarFactura(payload);
+    if (cuentaCreada) {
+      setCarrito([]);
+      if (tipoCliente === "eventual") {
+        setClienteEventualNombre("");
       }
-    } else {
-      if (!idVecino) return;
-      const resp = await onAgregarFiado({
-        id_vecino: Number(idVecino),
-        items: itemsPayload
-      });
-      if (resp) {
-        setCarrito([]);
-      }
+      await cargarReciboParaCuenta(cuentaCreada, idPagoMovil ? Number(idPagoMovil) : null);
     }
   };
 
@@ -136,6 +142,7 @@ export default function TabFactureroPOS({
     e.preventDefault();
     const creado = await onCrearVecino(nuevoVecino);
     if (creado) {
+      setTipoCliente("vecino");
       setIdVecino(String(creado.id));
       setNuevoVecino({ nombre: "", telefono: "", casa_apto: "" });
       setNuevoVecinoOpen(false);
@@ -168,7 +175,7 @@ export default function TabFactureroPOS({
         ))}
       </div>
 
-      {/* Grilla rápida de productos y sabores */}
+      {/* Grilla rápida de productos y sabores + Facturero Unificado */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         <div className="lg:col-span-7 space-y-3 min-w-0">
           {productosFiltrados.map((prod) => (
@@ -207,7 +214,7 @@ export default function TabFactureroPOS({
           ))}
         </div>
 
-        {/* Carrito / Facturero */}
+        {/* Carrito / Facturero Unificado */}
         <div className="lg:col-span-5 bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-4 h-fit">
           <div className="flex items-center justify-between">
             <h3 className="font-bold text-sm text-white flex items-center gap-2">
@@ -227,7 +234,7 @@ export default function TabFactureroPOS({
 
           {carrito.length === 0 ? (
             <p className="text-xs text-slate-400 py-6 text-center border border-dashed border-slate-800 rounded-xl">
-              Toca un sabor o producto para armar la factura o anotar fiado.
+              Toca un sabor o producto para armar la factura.
             </p>
           ) : (
             <div className="space-y-2">
@@ -275,160 +282,105 @@ export default function TabFactureroPOS({
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-2">
-            <button
-              type="button"
-              onClick={() => setModo("contado")}
-              className={`py-2.5 rounded-xl text-xs font-bold border min-h-[44px] ${
-                modo === "contado"
-                  ? "bg-emerald-600/20 border-emerald-500 text-emerald-300"
-                  : "bg-slate-800 border-slate-700 text-slate-400"
-              }`}
-            >
-              Cobro Inmediato
-            </button>
-            <button
-              type="button"
-              onClick={() => setModo("fiado")}
-              className={`py-2.5 rounded-xl text-xs font-bold border min-h-[44px] ${
-                modo === "fiado"
-                  ? "bg-amber-600/20 border-amber-500 text-amber-300"
-                  : "bg-slate-800 border-slate-700 text-slate-400"
-              }`}
-            >
-              Fiar a Vecino
-            </button>
-          </div>
+          <form onSubmit={handleGenerarFactura} className="space-y-3 text-xs">
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <label className="text-slate-300 font-semibold">¿A quién se factura?</label>
+                <button
+                  type="button"
+                  onClick={() => setNuevoVecinoOpen(!nuevoVecinoOpen)}
+                  className="text-indigo-400 hover:text-indigo-300 font-semibold flex items-center gap-1"
+                >
+                  <UserPlus className="w-3.5 h-3.5" /> Nuevo vecino
+                </button>
+              </div>
 
-          <form onSubmit={handleConfirmar} className="space-y-3 text-xs">
-            {modo === "contado" ? (
-              <>
-                <div>
-                  <label className="block text-slate-400 mb-1">Billetera donde entra el pago *</label>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setTipoCliente("eventual")}
+                  className={`py-2.5 px-2 rounded-xl text-xs font-bold border flex items-center justify-center gap-1.5 min-h-[44px] ${
+                    tipoCliente === "eventual"
+                      ? "bg-sky-600/20 border-sky-500 text-sky-200"
+                      : "bg-slate-800 border-slate-700 text-slate-400"
+                  }`}
+                >
+                  <Zap className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">Cliente eventual</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTipoCliente("vecino")}
+                  className={`py-2.5 px-2 rounded-xl text-xs font-bold border flex items-center justify-center gap-1.5 min-h-[44px] ${
+                    tipoCliente === "vecino"
+                      ? "bg-indigo-600/20 border-indigo-500 text-indigo-200"
+                      : "bg-slate-800 border-slate-700 text-slate-400"
+                  }`}
+                >
+                  <User className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">Vecino guardado</span>
+                </button>
+              </div>
+
+              {tipoCliente === "eventual" ? (
+                <div className="space-y-1.5">
+                  <input
+                    type="text"
+                    placeholder="Cliente eventual / Venta rápida (nombre opcional)"
+                    value={clienteEventualNombre}
+                    onChange={(e) => setClienteEventualNombre(e.target.value)}
+                    className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-white min-h-[44px]"
+                  />
+                  <p className="text-[11px] text-slate-400">
+                    Descuenta stock al instante y crea una cuenta pendiente lista para cobrar ahora o en minutos.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-1.5">
                   <select
-                    value={cuentaSel ? String(cuentaSel.id) : ""}
-                    onChange={(e) => {
-                      setIdCuenta(e.target.value);
-                      setMontoRecibido("");
-                    }}
+                    value={idVecino}
+                    onChange={(e) => setIdVecino(e.target.value)}
                     className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-white min-h-[44px]"
                     required
                   >
-                    {cuentas.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.nombre} ({c.moneda})
+                    <option value="">-- Selecciona un vecino --</option>
+                    {vecinos.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.nombre} {v.casa_apto ? `(${v.casa_apto})` : ""}
                       </option>
                     ))}
                   </select>
+                  <p className="text-[11px] text-slate-400">
+                    Descuenta stock al instante y consolida el pedido en la cuenta abierta del vecino.
+                  </p>
                 </div>
+              )}
+            </div>
 
-                <div>
-                  <label className="block text-slate-400 mb-1">
-                    Monto exacto recibido ({cuentaSel?.moneda || "VES"})
-                  </label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    min="0.01"
-                    inputMode="decimal"
-                    placeholder={
-                      cuentaSel?.moneda === "USD" ? subtotalUsd.toFixed(2) : totalBsEsperado.toFixed(2)
-                    }
-                    value={montoRecibido}
-                    onChange={(e) => setMontoRecibido(e.target.value)}
-                    className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono text-sm min-h-[44px]"
-                  />
-                  {carrito.length > 0 && (
-                    <p
-                      className={`text-[11px] mt-1 ${
-                        gananciaEst < 0 ? "text-rose-400 font-semibold" : "text-slate-400"
-                      }`}
-                    >
-                      Capital: {formatUsd(costoTotalUsd)} | Ganancia neta:{" "}
-                      {formatUsd(Math.max(0, gananciaEst))}
-                      {gananciaEst < 0 && " (No cubre el costo)"}
-                    </p>
-                  )}
-                </div>
-
-                {pagosMoviles.length > 0 && (
-                  <div>
-                    <label className="block text-slate-400 mb-1">Pago Móvil para la nota</label>
-                    <select
-                      value={idPagoMovil}
-                      onChange={(e) => setIdPagoMovil(e.target.value)}
-                      className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-white min-h-[44px]"
-                    >
-                      {pagosMoviles.map((pm) => (
-                        <option key={pm.id} value={pm.id}>
-                          {pm.alias} ({pm.banco})
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
-
-                <div className="grid grid-cols-2 gap-2">
-                  <input
-                    type="text"
-                    placeholder="Cliente (opcional)"
-                    value={clienteNombre}
-                    onChange={(e) => setClienteNombre(e.target.value)}
-                    className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-white min-h-[44px]"
-                  />
-                  <input
-                    type="text"
-                    placeholder="Ref. Pago (opc.)"
-                    value={referenciaPago}
-                    onChange={(e) => setReferenciaPago(e.target.value)}
-                    className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-white min-h-[44px]"
-                  />
-                </div>
-              </>
-            ) : (
-              <div className="space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <label className="text-slate-400">Seleccionar Vecino *</label>
-                  <button
-                    type="button"
-                    onClick={() => setNuevoVecinoOpen(!nuevoVecinoOpen)}
-                    className="text-indigo-400 hover:text-indigo-300 font-semibold flex items-center gap-1"
-                  >
-                    <UserPlus className="w-3.5 h-3.5" /> Nuevo vecino
-                  </button>
-                </div>
+            {pagosMoviles.length > 0 && (
+              <div>
+                <label className="block text-slate-400 mb-1">Pago Móvil para el recibo</label>
                 <select
-                  value={idVecino}
-                  onChange={(e) => setIdVecino(e.target.value)}
+                  value={idPagoMovil}
+                  onChange={(e) => setIdPagoMovil(e.target.value)}
                   className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-white min-h-[44px]"
-                  required
                 >
-                  <option value="">-- Elige un vecino --</option>
-                  {vecinos.map((v) => (
-                    <option key={v.id} value={v.id}>
-                      {v.nombre} {v.casa_apto ? `(${v.casa_apto})` : ""}
+                  {pagosMoviles.map((pm) => (
+                    <option key={pm.id} value={pm.id}>
+                      {pm.alias} ({pm.banco})
                     </option>
                   ))}
                 </select>
-                <p className="text-[11px] text-amber-300/90">
-                  El stock se descontará al instante y el pedido se sumará a su cuenta abierta.
-                </p>
               </div>
             )}
 
             <button
               type="submit"
-              disabled={loading || carrito.length === 0 || (modo === "fiado" && !idVecino)}
-              className={`w-full font-bold py-3 px-4 rounded-xl flex items-center justify-center gap-2 min-h-[44px] disabled:opacity-50 ${
-                modo === "contado"
-                  ? "bg-emerald-600 hover:bg-emerald-500 text-white"
-                  : "bg-amber-600 hover:bg-amber-500 text-white"
-              }`}
+              disabled={loading || carrito.length === 0 || (tipoCliente === "vecino" && !idVecino)}
+              className="w-full bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold py-3 px-4 rounded-xl flex items-center justify-center gap-2 min-h-[44px]"
             >
-              {modo === "contado" ? <Receipt className="w-4 h-4" /> : <CheckCircle2 className="w-4 h-4" />}
-              <span>
-                {modo === "contado" ? "Registrar Venta y Generar Nota" : "Descontar Stock y Anotar Fiado"}
-              </span>
+              <Receipt className="w-4 h-4" />
+              <span>Generar Factura</span>
             </button>
           </form>
 
@@ -464,7 +416,8 @@ export default function TabFactureroPOS({
               </div>
               <button
                 type="submit"
-                className="w-full bg-indigo-600 hover:bg-indigo-500 text-white font-bold py-2 rounded-lg min-h-[40px]"
+                disabled={loading}
+                className="w-full bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-bold py-2 rounded-lg min-h-[40px]"
               >
                 Guardar Vecino
               </button>
@@ -478,6 +431,28 @@ export default function TabFactureroPOS({
         onClose={() => setReciboModal(null)}
         titulo={reciboModal?.titulo}
         mensaje={reciboModal?.mensaje || ""}
+        telefonoDestino={reciboModal?.telefono_destino}
+        pagosMoviles={pagosMoviles}
+        selectedPmId={reciboModal?.selectedPmId}
+        onChangePagoMovil={(pmId) => cargarReciboParaCuenta(reciboModal.cuenta, pmId)}
+        onRegistrarPagoAhora={
+          reciboModal?.cuenta
+            ? () => {
+                const target = reciboModal.cuenta;
+                setReciboModal(null);
+                setCuentaACobrar(target);
+              }
+            : null
+        }
+      />
+
+      <ModalCobrarCuenta
+        cuenta={cuentaACobrar}
+        cuentas={cuentas}
+        tasaUsdBcv={tasaUsdBcv}
+        loading={loading}
+        onClose={() => setCuentaACobrar(null)}
+        onConfirmPago={onPagarFiado}
       />
     </div>
   );

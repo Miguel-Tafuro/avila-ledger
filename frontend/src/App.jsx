@@ -12,6 +12,7 @@ export default function App() {
   const [authChecked, setAuthChecked] = useState(false);
   const [session, setSession] = useState(null);
   const [activeTab, setActiveTab] = useState("tesoreria");
+  const [preselectedVecinoId, setPreselectedVecinoId] = useState(null);
   const [loading, setLoading] = useState(false);
   const [syncingRates, setSyncingRates] = useState(false);
   const [toast, setToast] = useState(null);
@@ -241,24 +242,16 @@ export default function App() {
             pagosMoviles={pagosMoviles}
             tasaUsdBcv={tasa?.tasa_usd_bcv || 1}
             loading={loading}
-            onRegistrarVentaContado={(payload) =>
-              runAction(
-                () =>
-                  apiRequest("/api/admin/ventas/contado", {
-                    method: "POST",
-                    body: JSON.stringify(payload)
-                  }),
-                "Venta registrada con éxito."
-              )
-            }
-            onAgregarFiado={(payload) =>
+            preselectedVecinoId={preselectedVecinoId}
+            onClearPreselectedVecino={() => setPreselectedVecinoId(null)}
+            onGenerarFactura={(payload) =>
               runAction(
                 () =>
                   apiRequest("/api/admin/fiados/agregar", {
                     method: "POST",
                     body: JSON.stringify(payload)
                   }),
-                "Stock descontado y anotado a la cuenta del vecino."
+                "Factura generada y stock descontado."
               )
             }
             onCrearVecino={(payload) =>
@@ -271,6 +264,16 @@ export default function App() {
                 "Vecino registrado."
               )
             }
+            onPagarFiado={(idCuenta, payload) =>
+              runAction(
+                () =>
+                  apiRequest(`/api/admin/fiados/${idCuenta}/pagar`, {
+                    method: "POST",
+                    body: JSON.stringify(payload)
+                  }),
+                "Pago registrado en Libro Diario."
+              )
+            }
           />
         )}
 
@@ -281,7 +284,10 @@ export default function App() {
             pagosMoviles={pagosMoviles}
             tasaUsdBcv={tasa?.tasa_usd_bcv || 1}
             loading={loading}
-            onGoToPOS={() => setActiveTab("pos")}
+            onGoToPOS={(vecinoId) => {
+              if (vecinoId) setPreselectedVecinoId(vecinoId);
+              setActiveTab("pos");
+            }}
             onPagarFiado={(idCuenta, payload) =>
               runAction(
                 () =>
@@ -318,7 +324,7 @@ export default function App() {
                     method: "POST",
                     body: JSON.stringify(payload)
                   }),
-                "Reposición aplicada."
+                "Compra / surtido aplicado."
               )
             }
             onCrearProducto={(payload) =>
@@ -331,6 +337,22 @@ export default function App() {
                 "Producto creado."
               )
             }
+            onEditarProducto={(idProducto, payload) =>
+              runAction(
+                () =>
+                  apiRequest(`/api/admin/inventario/productos/${idProducto}`, {
+                    method: "PUT",
+                    body: JSON.stringify(payload)
+                  }),
+                "Producto actualizado."
+              )
+            }
+            onEliminarProducto={(idProducto) =>
+              runAction(
+                () => apiRequest(`/api/admin/inventario/productos/${idProducto}`, { method: "DELETE" }),
+                "Producto eliminado del catálogo activo."
+              )
+            }
             onCrearSabor={(payload) =>
               runAction(
                 () =>
@@ -339,6 +361,22 @@ export default function App() {
                     body: JSON.stringify(payload)
                   }),
                 "Sabor agregado."
+              )
+            }
+            onEditarSabor={(idSabor, payload) =>
+              runAction(
+                () =>
+                  apiRequest(`/api/admin/inventario/sabores/${idSabor}`, {
+                    method: "PUT",
+                    body: JSON.stringify(payload)
+                  }),
+                "Sabor actualizado."
+              )
+            }
+            onEliminarSabor={(idSabor) =>
+              runAction(
+                () => apiRequest(`/api/admin/inventario/sabores/${idSabor}`, { method: "DELETE" }),
+                "Sabor eliminado del catálogo activo."
               )
             }
             onToggleSaborWs={(sabor) =>
