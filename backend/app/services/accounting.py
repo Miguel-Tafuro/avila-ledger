@@ -1,3 +1,4 @@
+import secrets
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import List, Tuple
@@ -11,6 +12,22 @@ from .rates import get_latest_rate
 
 ZERO = Decimal("0.00")
 CENT = Decimal("0.01")
+EVENTUAL_VECINO_MARKER = "__sistema_eventual__"
+
+
+def get_or_create_eventual_vecino(db: Session) -> models.Vecino:
+    """Obtiene o crea el registro interno de respaldo para facturas de clientes eventuales."""
+    vecino = db.query(models.Vecino).filter_by(notas=EVENTUAL_VECINO_MARKER).first()
+    if not vecino:
+        vecino = models.Vecino(
+            nombre="Cliente eventual",
+            telefono=None,
+            casa_apto="Venta rápida",
+            notas=EVENTUAL_VECINO_MARKER,
+        )
+        db.add(vecino)
+        db.flush()
+    return vecino
 
 
 def q2(value: Decimal | float | int) -> Decimal:
@@ -69,7 +86,7 @@ def _consume_inventory_items(
             db.query(models.SaborVariante)
             .options(joinedload(models.SaborVariante.producto))
             .filter_by(id=item.id_sabor_variante)
-            .with_for_update()
+            .with_for_update(of=models.SaborVariante)
             .first()
         )
         if not sabor or not sabor.activo or not sabor.producto or not sabor.producto.activo:
@@ -110,8 +127,12 @@ def _consume_inventory_items(
 
 
 def registrar_venta_contado(db: Session, datos: schemas.VentaContadoCreate) -> Tuple[models.VentaContado, List[dict]]:
-    cuenta = db.query(models.CuentaFinanciera).filter_by(id_cuenta=datos.id_cuenta_destino) if hasattr(models.CuentaFinanciera, "id_cuenta") else db.query(models.CuentaFinanciera).filter_by(id=datos.id_cuenta_destino)
-    cuenta = cuenta.with_for_update().first()
+    cuenta = (
+        db.query(models.CuentaFinanciera)
+        .filter_by(id=datos.id_cuenta_destino)
+        .with_for_update()
+        .first()
+    )
     if not cuenta or not cuenta.activa:
         raise HTTPException(status_code=404, detail="Billetera receptora no encontrada.")
 
@@ -132,7 +153,7 @@ def registrar_venta_contado(db: Session, datos: schemas.VentaContadoCreate) -> T
     resumen_texto = " | ".join(
         f"{it['cantidad']}x {it['descripcion']} (${it['subtotal_usd']:.2f})" for it in resolved_items
     )
-    numero_recibo = f"REC-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
+    numero_recibo = f"REC-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}-{secrets.token_hex(2).upper()}"
 
     venta = models.VentaContado(
         numero_recibo=numero_recibo,
@@ -176,21 +197,26 @@ def registrar_venta_contado(db: Session, datos: schemas.VentaContadoCreate) -> T
 
 
 def agregar_a_fiado_vecino(db: Session, datos: schemas.FiadoAgregarRequest) -> models.CuentaVecino:
-    vecino = db.query(models.Vecino).filter_by(id=datos.id_vecino).first()
-    if not vecino:
-        raise HTTPException(status_code=404, detail="Vecino no encontrado.")
+    if datos.es_cliente_eventual:
+        vecino = get_or_create_eventual_vecino(db)
+        etiqueta = (
+            datos.cliente_eventual_nombre.strip()
+            if datos.cliente_eventual_nombre and datos.cliente_eventual_nombre.strip()
+            else "Cliente eventual"
+        )
+    else:
+        vecino = db.query(models.Vecino).filter_by(id=datos.id_vecino).first()
+        if not vecino or vecino.notas == EVENTUAL_VECINO_MARKER:
+            raise HTTPException(status_code=404, detail="Vecino no encontrado.")
+        etiqueta = None
 
     resolved_items, subtotal_add, costo_add = _consume_inventory_items(db, datos.items)
 
-    cuenta_abierta = (
-        db.query(models.CuentaVecino)
-        .filter_by(id_vecino=vecino.id, estado="abierta")
-        .with_for_update()
-        .first()
-    )
-    if not cuenta_abierta:
+    if datos.es_cliente_eventual:
+        # Cada venta rápida / cliente eventual genera su propia cuenta pendiente independiente
         cuenta_abierta = models.CuentaVecino(
             id_vecino=vecino.id,
+            etiqueta_cliente=etiqueta,
             estado="abierta",
             subtotal_usd=ZERO,
             costo_total_usd=ZERO,
@@ -199,6 +225,25 @@ def agregar_a_fiado_vecino(db: Session, datos: schemas.FiadoAgregarRequest) -> m
         )
         db.add(cuenta_abierta)
         db.flush()
+    else:
+        cuenta_abierta = (
+            db.query(models.CuentaVecino)
+            .filter_by(id_vecino=vecino.id, estado="abierta")
+            .with_for_update()
+            .first()
+        )
+        if not cuenta_abierta:
+            cuenta_abierta = models.CuentaVecino(
+                id_vecino=vecino.id,
+                etiqueta_cliente=None,
+                estado="abierta",
+                subtotal_usd=ZERO,
+                costo_total_usd=ZERO,
+                capital_recuperado_usd=ZERO,
+                saldo_pendiente_usd=ZERO,
+            )
+            db.add(cuenta_abierta)
+            db.flush()
 
     for it in resolved_items:
         db.add(
@@ -231,7 +276,7 @@ def pagar_cuenta_vecino(
         db.query(models.CuentaVecino)
         .options(joinedload(models.CuentaVecino.vecino))
         .filter_by(id=id_cuenta_vecino)
-        .with_for_update()
+        .with_for_update(of=models.CuentaVecino)
         .first()
     )
     if not cuenta_vecino:
@@ -239,28 +284,52 @@ def pagar_cuenta_vecino(
     if cuenta_vecino.estado != "abierta":
         raise HTTPException(status_code=400, detail="Esta cuenta ya fue saldada.")
 
-    billetera = db.query(models.CuentaFinanciera).filter_by(id=datos.id_cuenta_destino).with_for_update().first()
-    if not billetera or not billetera.activa:
-        raise HTTPException(status_code=404, detail="Billetera receptora no encontrada.")
+    wallet_ids = sorted({linea.id_cuenta_destino for linea in datos.pagos})
+    billeteras_rows = (
+        db.query(models.CuentaFinanciera)
+        .filter(models.CuentaFinanciera.id.in_(wallet_ids), models.CuentaFinanciera.activa.is_(True))
+        .order_by(models.CuentaFinanciera.id.asc())
+        .with_for_update()
+        .all()
+    )
+    billeteras_map = {b.id: b for b in billeteras_rows}
+    for linea in datos.pagos:
+        if linea.id_cuenta_destino not in billeteras_map:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Billetera receptora #{linea.id_cuenta_destino} no encontrada.",
+            )
 
     tasa = get_latest_rate(db)
     tasa_usd = Decimal(str(tasa.tasa_usd_bcv))
 
-    monto_recibido = q2(datos.monto_recibido_nativo)
-    ingreso_usd = native_to_usd(monto_recibido, billetera.moneda, tasa_usd)
+    lineas_calc = []
+    ingreso_usd_total = ZERO
+    for linea in datos.pagos:
+        billetera = billeteras_map[linea.id_cuenta_destino]
+        monto_nativo = q2(linea.monto_recibido_nativo)
+        ingreso_usd_linea = native_to_usd(monto_nativo, billetera.moneda, tasa_usd)
+        ingreso_usd_total = q2(ingreso_usd_total + ingreso_usd_linea)
+        lineas_calc.append(
+            {
+                "billetera": billetera,
+                "monto_nativo": monto_nativo,
+                "ingreso_usd": ingreso_usd_linea,
+                "referencia_pago": linea.referencia_pago.strip() if linea.referencia_pago and linea.referencia_pago.strip() else None,
+            }
+        )
 
-    imp_cap, imp_gan = compute_capital_first_split(
-        ingreso_usd=ingreso_usd,
+    imp_cap_total, imp_gan_total = compute_capital_first_split(
+        ingreso_usd=ingreso_usd_total,
         costo_total_usd=Decimal(str(cuenta_vecino.costo_total_usd)),
         capital_ya_recuperado_usd=Decimal(str(cuenta_vecino.capital_recuperado_usd)),
         es_abono_parcial=datos.es_abono_parcial,
     )
 
-    billetera.saldo_actual = q2(Decimal(str(billetera.saldo_actual)) + monto_recibido)
-    cuenta_vecino.capital_recuperado_usd = q2(Decimal(str(cuenta_vecino.capital_recuperado_usd)) + imp_cap)
+    cuenta_vecino.capital_recuperado_usd = q2(Decimal(str(cuenta_vecino.capital_recuperado_usd)) + imp_cap_total)
 
     if datos.es_abono_parcial:
-        nuevo_saldo = max(ZERO, q2(Decimal(str(cuenta_vecino.saldo_pendiente_usd)) - ingreso_usd))
+        nuevo_saldo = max(ZERO, q2(Decimal(str(cuenta_vecino.saldo_pendiente_usd)) - ingreso_usd_total))
         cuenta_vecino.saldo_pendiente_usd = nuevo_saldo
         if nuevo_saldo <= Decimal("0.01"):
             cuenta_vecino.saldo_pendiente_usd = ZERO
@@ -271,35 +340,90 @@ def pagar_cuenta_vecino(
         cuenta_vecino.estado = "pagada"
         cuenta_vecino.cerrada_en = datetime.now(timezone.utc)
 
-    nombre_vecino = cuenta_vecino.vecino.nombre if cuenta_vecino.vecino else f"Vecino #{cuenta_vecino.id_vecino}"
-    accion = "Abono fiado" if datos.es_abono_parcial and cuenta_vecino.estado == "abierta" else "Liquidación fiado"
-
-    asiento = models.TransaccionLibroDiario(
-        tipo_movimiento="pago_fiado",
-        id_cuenta_destino=billetera.id,
-        id_cuenta_vecino=cuenta_vecino.id,
-        moneda_operacion=billetera.moneda,
-        monto_moneda_cuenta=monto_recibido,
-        tasa_bcv_aplicada=tasa_usd,
-        monto_usd_equivalente=ingreso_usd,
-        impacto_capital=imp_cap,
-        impacto_ganancia=imp_gan,
-        concepto=f"{accion} {nombre_vecino} ({billetera.nombre})",
-        referencia_pago=datos.referencia_pago,
-        notas=datos.notas,
+    nombre_cliente = (
+        cuenta_vecino.etiqueta_cliente
+        or (cuenta_vecino.vecino.nombre if cuenta_vecino.vecino else f"Vecino #{cuenta_vecino.id_vecino}")
     )
-    db.add(asiento)
+    accion = "Abono fiado" if datos.es_abono_parcial and cuenta_vecino.estado == "abierta" else "Liquidación fiado"
+    es_mixto = len(lineas_calc) > 1
+
+    capital_restante_a_asignar = imp_cap_total
+    pagos_resp: List[schemas.PagoLineaResponse] = []
+
+    for idx, item in enumerate(lineas_calc, start=1):
+        billetera = item["billetera"]
+        monto_nativo = item["monto_nativo"]
+        ingreso_linea = item["ingreso_usd"]
+
+        cap_linea = min(ingreso_linea, capital_restante_a_asignar)
+        gan_linea = q2(ingreso_linea - cap_linea)
+        capital_restante_a_asignar = q2(capital_restante_a_asignar - cap_linea)
+
+        billetera.saldo_actual = q2(Decimal(str(billetera.saldo_actual)) + monto_nativo)
+
+        concepto = (
+            f"{accion} mixto ({idx}/{len(lineas_calc)}) {nombre_cliente} ({billetera.nombre})"
+            if es_mixto
+            else f"{accion} {nombre_cliente} ({billetera.nombre})"
+        )
+
+        db.add(
+            models.TransaccionLibroDiario(
+                tipo_movimiento="pago_fiado",
+                id_cuenta_destino=billetera.id,
+                id_cuenta_vecino=cuenta_vecino.id,
+                moneda_operacion=billetera.moneda,
+                monto_moneda_cuenta=monto_nativo,
+                tasa_bcv_aplicada=tasa_usd,
+                monto_usd_equivalente=ingreso_linea,
+                impacto_capital=cap_linea,
+                impacto_ganancia=gan_linea,
+                concepto=concepto,
+                referencia_pago=item["referencia_pago"],
+                notas=datos.notas,
+            )
+        )
+
+        pagos_resp.append(
+            schemas.PagoLineaResponse(
+                id_cuenta_destino=billetera.id,
+                cuenta_nombre=billetera.nombre,
+                moneda_recibida=billetera.moneda,
+                monto_recibido_nativo=float(monto_nativo),
+                ingreso_usd_equivalente=float(ingreso_linea),
+                impacto_capital_usd=float(cap_linea),
+                impacto_ganancia_usd=float(gan_linea),
+                referencia_pago=item["referencia_pago"],
+            )
+        )
+
     db.commit()
 
+    monedas = {p.moneda_recibida for p in pagos_resp}
+    if len(monedas) == 1:
+        moneda_resumen = next(iter(monedas))
+        monto_nativo_resumen = float(q2(sum(Decimal(str(p.monto_recibido_nativo)) for p in pagos_resp)))
+    else:
+        moneda_resumen = "MIXTO"
+        monto_nativo_resumen = float(ingreso_usd_total)
+
+    if es_mixto:
+        detalle_str = " + ".join(f"{p.monto_recibido_nativo:.2f} {p.moneda_recibida}" for p in pagos_resp)
+        msg = f"{accion} mixto registrado ({detalle_str} ≈ ${ingreso_usd_total:.2f})."
+    else:
+        p0 = pagos_resp[0]
+        msg = f"{accion} registrado ({p0.monto_recibido_nativo:.2f} {p0.moneda_recibida} ≈ ${ingreso_usd_total:.2f})."
+
     return schemas.PagarFiadoResponse(
-        message=f"{accion} registrado ({monto_recibido:.2f} {billetera.moneda} ≈ ${ingreso_usd:.2f}).",
+        message=msg,
         estado_cuenta=cuenta_vecino.estado,
         saldo_pendiente_usd=float(cuenta_vecino.saldo_pendiente_usd),
-        monto_recibido_nativo=float(monto_recibido),
-        moneda_recibida=billetera.moneda,
-        ingreso_usd_equivalente=float(ingreso_usd),
-        impacto_capital_usd=float(imp_cap),
-        impacto_ganancia_usd=float(imp_gan),
+        monto_recibido_nativo=monto_nativo_resumen,
+        moneda_recibida=moneda_resumen,
+        ingreso_usd_equivalente=float(ingreso_usd_total),
+        impacto_capital_usd=float(imp_cap_total),
+        impacto_ganancia_usd=float(imp_gan_total),
+        pagos=pagos_resp,
     )
 
 
@@ -397,8 +521,16 @@ def registrar_movimiento_tesoreria(db: Session, datos: schemas.MovimientoTesorer
         if datos.id_cuenta_origen == datos.id_cuenta_destino:
             raise HTTPException(status_code=400, detail="Origen y destino deben ser diferentes.")
 
-        c_orig = db.query(models.CuentaFinanciera).filter_by(id=datos.id_cuenta_origen).with_for_update().first()
-        c_dest = db.query(models.CuentaFinanciera).filter_by(id=datos.id_cuenta_destino).with_for_update().first()
+        cuentas_tr = (
+            db.query(models.CuentaFinanciera)
+            .filter(models.CuentaFinanciera.id.in_(sorted([datos.id_cuenta_origen, datos.id_cuenta_destino])))
+            .order_by(models.CuentaFinanciera.id.asc())
+            .with_for_update()
+            .all()
+        )
+        cuentas_map = {c.id: c for c in cuentas_tr}
+        c_orig = cuentas_map.get(datos.id_cuenta_origen)
+        c_dest = cuentas_map.get(datos.id_cuenta_destino)
         if not c_orig or not c_dest:
             raise HTTPException(status_code=404, detail="Billetera no encontrada.")
         if Decimal(str(c_orig.saldo_actual)) < monto:

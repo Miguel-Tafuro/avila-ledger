@@ -9,7 +9,7 @@ from ..models import (
     MetodoPagoMovil,
     Producto,
 )
-from .accounting import q2
+from .accounting import EVENTUAL_VECINO_MARKER, q2
 from .rates import get_latest_rate
 
 
@@ -170,14 +170,28 @@ def generar_recibo_fiado_whatsapp(
 
     saldo_usd = q2(cuenta_vecino.saldo_pendiente_usd)
     total_ves = q2(saldo_usd * tasa_usd)
-    vecino_nombre = cuenta_vecino.vecino.nombre if cuenta_vecino.vecino else f"Vecino #{cuenta_vecino.id_vecino}"
+    es_eventual = bool(cuenta_vecino.etiqueta_cliente) or (
+        cuenta_vecino.vecino is not None and cuenta_vecino.vecino.notas == EVENTUAL_VECINO_MARKER
+    )
+    nombre_cliente = (
+        cuenta_vecino.etiqueta_cliente
+        or (cuenta_vecino.vecino.nombre if cuenta_vecino.vecino else f"Vecino #{cuenta_vecino.id_vecino}")
+    )
 
-    lines = [
-        f"🧾 *Estado de Cuenta Consolidado — {negocio}*",
-        f"👤 Vecino: *{vecino_nombre}*",
-        "",
-        "📦 *Consumos acumulados:*",
-    ]
+    if es_eventual:
+        lines = [
+            f"🧾 *Nota de Pedido / Factura — {negocio}*",
+            f"👤 Cliente: *{nombre_cliente}*",
+            "",
+            "📦 *Detalle del pedido:*",
+        ]
+    else:
+        lines = [
+            f"🧾 *Estado de Cuenta Consolidado — {negocio}*",
+            f"👤 Vecino: *{nombre_cliente}*",
+            "",
+            "📦 *Consumos acumulados:*",
+        ]
     for det in cuenta_vecino.detalles:
         fecha_str = det.fecha_consumo.strftime("%d/%m") if det.fecha_consumo else ""
         lines.append(

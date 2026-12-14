@@ -5,11 +5,12 @@ from typing import List, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Response, status
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import or_
 from sqlalchemy.orm import Session, joinedload
 
 from . import models, schemas
 from .config import Settings, get_settings
-from .database import Base, SessionLocal, engine, get_db
+from .database import Base, SessionLocal, engine, ensure_schema_migrations, get_db
 from .seed import run_seed
 from .services import accounting, auth, rates, whatsapp
 
@@ -17,6 +18,7 @@ from .services import accounting, auth, rates, whatsapp
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     Base.metadata.create_all(bind=engine)
+    ensure_schema_migrations(engine)
     db = SessionLocal()
     try:
         run_seed(db, get_settings())
@@ -28,7 +30,7 @@ async def lifespan(_app: FastAPI):
 settings = get_settings()
 app = FastAPI(
     title="Ávila Ledger API",
-    version="1.0.0",
+    version="1.1.0",
     description="API de Tesorería Capital-First, Tasas BCV/USDT, Inventario por Sabores, Facturero WhatsApp y Fiados.",
     lifespan=lifespan,
 )
@@ -49,7 +51,7 @@ app.add_middleware(
 
 @app.get("/api/health")
 def health_check():
-    return {"status": "ok", "app": "Ávila Ledger", "version": "1.0.0", "timestamp": datetime.now(timezone.utc)}
+    return {"status": "ok", "app": "Ávila Ledger", "version": "1.1.0", "timestamp": datetime.now(timezone.utc)}
 
 
 @app.post("/api/auth/magic-link", response_model=schemas.MagicLinkResponse)
@@ -268,7 +270,29 @@ def actualizar_producto(
         setattr(prod, field, val.strip() if isinstance(val, str) else val)
     db.commit()
     db.refresh(prod)
+    prod.sabores = [s for s in prod.sabores if s.activo]
     return prod
+
+
+@app.delete("/api/admin/inventario/productos/{id_producto}", status_code=status.HTTP_204_NO_CONTENT)
+def eliminar_producto(
+    id_producto: int,
+    db: Session = Depends(get_db),
+    _admin: str = Depends(auth.get_current_admin),
+):
+    prod = (
+        db.query(models.Producto)
+        .options(joinedload(models.Producto.sabores))
+        .filter_by(id=id_producto, activo=True)
+        .first()
+    )
+    if not prod:
+        raise HTTPException(status_code=404, detail="Producto no encontrado.")
+    prod.activo = False
+    for sabor in prod.sabores:
+        sabor.activo = False
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @app.post("/api/admin/inventario/sabores", response_model=schemas.SaborVarianteResponse, status_code=status.HTTP_201_CREATED)
@@ -310,6 +334,20 @@ def actualizar_sabor(
     return sabor
 
 
+@app.delete("/api/admin/inventario/sabores/{id_sabor}", status_code=status.HTTP_204_NO_CONTENT)
+def eliminar_sabor(
+    id_sabor: int,
+    db: Session = Depends(get_db),
+    _admin: str = Depends(auth.get_current_admin),
+):
+    sabor = db.query(models.SaborVariante).filter_by(id=id_sabor, activo=True).first()
+    if not sabor:
+        raise HTTPException(status_code=404, detail="Sabor no encontrado.")
+    sabor.activo = False
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
 @app.patch("/api/admin/inventario/sabores/{id_sabor}/stock", response_model=schemas.SaborVarianteResponse)
 def ajustar_stock_rapido(
     id_sabor: int,
@@ -317,7 +355,7 @@ def ajustar_stock_rapido(
     db: Session = Depends(get_db),
     _admin: str = Depends(auth.get_current_admin),
 ):
-    sabor = db.query(models.SaborVariante).filter_by(id=id_sabor).with_for_update().first()
+    sabor = db.query(models.SaborVariante).filter_by(id=id_sabor, activo=True).with_for_update().first()
     if not sabor:
         raise HTTPException(status_code=404, detail="Sabor no encontrado.")
     nuevo = sabor.stock_actual + datos.delta
@@ -339,10 +377,10 @@ def reponer_inventario(
         db.query(models.SaborVariante)
         .options(joinedload(models.SaborVariante.producto))
         .filter_by(id=datos.id_sabor_variante)
-        .with_for_update()
+        .with_for_update(of=models.SaborVariante)
         .first()
     )
-    if not sabor or not sabor.producto:
+    if not sabor or not sabor.activo or not sabor.producto or not sabor.producto.activo:
         raise HTTPException(status_code=404, detail="Variante de inventario no encontrada.")
 
     sabor.stock_actual += datos.cantidad
@@ -436,7 +474,17 @@ def listar_vecinos(
     db: Session = Depends(get_db),
     _admin: str = Depends(auth.get_current_admin),
 ):
-    return db.query(models.Vecino).order_by(models.Vecino.nombre.asc()).all()
+    return (
+        db.query(models.Vecino)
+        .filter(
+            or_(
+                models.Vecino.notas.is_(None),
+                models.Vecino.notas != accounting.EVENTUAL_VECINO_MARKER,
+            )
+        )
+        .order_by(models.Vecino.nombre.asc())
+        .all()
+    )
 
 
 @app.post("/api/admin/vecinos", response_model=schemas.VecinoResponse, status_code=status.HTTP_201_CREATED)
@@ -459,12 +507,20 @@ def crear_vecino(
 
 def _serialize_cuenta_vecino(cuenta: models.CuentaVecino, tasa_usd: Decimal) -> schemas.CuentaVecinoResponse:
     saldo_usd = accounting.q2(cuenta.saldo_pendiente_usd)
+    es_eventual = bool(cuenta.etiqueta_cliente) or (
+        cuenta.vecino is not None and cuenta.vecino.notas == accounting.EVENTUAL_VECINO_MARKER
+    )
+    nombre_mostrar = (
+        cuenta.etiqueta_cliente
+        or (cuenta.vecino.nombre if cuenta.vecino else f"Vecino #{cuenta.id_vecino}")
+    )
     return schemas.CuentaVecinoResponse(
         id=cuenta.id,
         id_vecino=cuenta.id_vecino,
-        vecino_nombre=cuenta.vecino.nombre if cuenta.vecino else f"Vecino #{cuenta.id_vecino}",
-        vecino_telefono=cuenta.vecino.telefono if cuenta.vecino else None,
-        vecino_casa_apto=cuenta.vecino.casa_apto if cuenta.vecino else None,
+        vecino_nombre=nombre_mostrar,
+        vecino_telefono=None if es_eventual else (cuenta.vecino.telefono if cuenta.vecino else None),
+        vecino_casa_apto=None if es_eventual else (cuenta.vecino.casa_apto if cuenta.vecino else None),
+        es_cliente_eventual=es_eventual,
         estado=cuenta.estado,
         subtotal_usd=float(cuenta.subtotal_usd),
         costo_total_usd=float(cuenta.costo_total_usd),
@@ -552,13 +608,21 @@ def obtener_factura_fiado(
     if not cuenta:
         raise HTTPException(status_code=404, detail="Cuenta de vecino no encontrada.")
     mensaje, total_usd, total_ves, tasa_usd = whatsapp.generar_recibo_fiado_whatsapp(db, cuenta, id_pago_movil)
+    es_eventual = bool(cuenta.etiqueta_cliente) or (
+        cuenta.vecino is not None and cuenta.vecino.notas == accounting.EVENTUAL_VECINO_MARKER
+    )
+    nombre_mostrar = (
+        cuenta.etiqueta_cliente
+        or (cuenta.vecino.nombre if cuenta.vecino else f"Vecino #{cuenta.id_vecino}")
+    )
+    titulo = f"Factura — {nombre_mostrar}" if es_eventual else f"Estado de Cuenta — {nombre_mostrar}"
     return schemas.ReciboWhatsAppResponse(
-        titulo=f"Estado de Cuenta — {cuenta.vecino.nombre if cuenta.vecino else 'Vecino'}",
+        titulo=titulo,
         mensaje=mensaje,
         total_usd=total_usd,
         total_ves=total_ves,
         tasa_usd_bcv=tasa_usd,
-        telefono_destino=cuenta.vecino.telefono if cuenta.vecino else None,
+        telefono_destino=None if es_eventual else (cuenta.vecino.telefono if cuenta.vecino else None),
     )
 
 

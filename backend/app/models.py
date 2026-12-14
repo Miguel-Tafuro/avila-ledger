@@ -131,6 +131,7 @@ class CuentaVecino(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     id_vecino = Column(Integer, ForeignKey("vecino.id", ondelete="RESTRICT"), nullable=False, index=True)
+    etiqueta_cliente = Column(String(120), nullable=True)
     estado = Column(String(20), nullable=False, default="abierta", index=True)  # abierta | pagada
     subtotal_usd = Column(Numeric(14, 2), nullable=False, default=0)
     costo_total_usd = Column(Numeric(14, 2), nullable=False, default=0)

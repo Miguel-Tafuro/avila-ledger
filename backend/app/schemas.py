@@ -2,7 +2,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import List, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 # =============================================================================
@@ -69,7 +69,14 @@ class SaborVarianteUpdate(BaseModel):
 
 
 class SaborAjusteStock(BaseModel):
-    delta: int = Field(..., ne=0)
+    delta: int
+
+    @field_validator("delta")
+    @classmethod
+    def delta_must_not_be_zero(cls, value: int) -> int:
+        if value == 0:
+            raise ValueError("El ajuste de stock no puede ser cero.")
+        return value
 
 
 class SaborVarianteResponse(BaseModel):
@@ -191,8 +198,16 @@ class VecinoResponse(BaseModel):
 
 
 class FiadoAgregarRequest(BaseModel):
-    id_vecino: int
+    id_vecino: Optional[int] = None
+    es_cliente_eventual: bool = False
+    cliente_eventual_nombre: Optional[str] = Field(default=None, max_length=120)
     items: List[CarritoItemInput] = Field(..., min_length=1)
+
+    @model_validator(mode="after")
+    def validate_destinatario(self):
+        if not self.es_cliente_eventual and self.id_vecino is None:
+            raise ValueError("Debes seleccionar un vecino o marcar Cliente eventual / Venta rápida.")
+        return self
 
 
 class DetalleCuentaVecinoResponse(BaseModel):
@@ -214,6 +229,7 @@ class CuentaVecinoResponse(BaseModel):
     vecino_nombre: str
     vecino_telefono: Optional[str] = None
     vecino_casa_apto: Optional[str] = None
+    es_cliente_eventual: bool = False
     estado: str
     subtotal_usd: float
     costo_total_usd: float
@@ -226,12 +242,27 @@ class CuentaVecinoResponse(BaseModel):
     detalles: List[DetalleCuentaVecinoResponse] = []
 
 
-class PagarFiadoRequest(BaseModel):
+class PagoLineaInput(BaseModel):
     id_cuenta_destino: int
     monto_recibido_nativo: Decimal = Field(..., gt=0)
+    referencia_pago: Optional[str] = Field(default=None, max_length=100)
+
+
+class PagarFiadoRequest(BaseModel):
+    pagos: List[PagoLineaInput] = Field(..., min_length=1)
     es_abono_parcial: bool = False
-    referencia_pago: Optional[str] = None
     notas: Optional[str] = None
+
+
+class PagoLineaResponse(BaseModel):
+    id_cuenta_destino: int
+    cuenta_nombre: str
+    moneda_recibida: str
+    monto_recibido_nativo: float
+    ingreso_usd_equivalente: float
+    impacto_capital_usd: float
+    impacto_ganancia_usd: float
+    referencia_pago: Optional[str] = None
 
 
 class PagarFiadoResponse(BaseModel):
@@ -243,6 +274,7 @@ class PagarFiadoResponse(BaseModel):
     ingreso_usd_equivalente: float
     impacto_capital_usd: float
     impacto_ganancia_usd: float
+    pagos: List[PagoLineaResponse] = []
 
 
 # =============================================================================
