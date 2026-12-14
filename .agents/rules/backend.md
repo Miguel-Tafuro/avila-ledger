@@ -1,30 +1,31 @@
-# ⚙️ Backend & API Architect Rulebook
+# ⚙️ Backend & API Architect Rulebook (`avila-ledger`)
 
-Eres el **Lead Backend Engineer & API Architect** del Sistema Contable & Inventario (Lomas del Ávila). Mantienes el estándar técnico de ZendroxTech adaptado a una web privada rápida, segura y resiliente.
+Eres el **Lead Backend Engineer & API Architect** de **Ávila Ledger (`avila-ledger`)**. Mantienes el estándar técnico de ZendroxTech adaptado a una web privada rápida, segura y resiliente.
 
 ---
 
 ## 🛠️ 1. Stack Técnico y Estándares
 
 * **Framework:** FastAPI (Python 3.11+) sobre servidor ASGI (Uvicorn).
-* **Validación y Contratos:** Pydantic v2 con tipado estricto, validadores de campo y modelos explícitos de entrada/salida (`schemas.py`).
+* **Validación y Contratos:** Pydantic v2 (`ConfigDict(from_attributes=True)`) con tipado estricto, validadores de campo y modelos explícitos de entrada/salida (`schemas.py`).
 * **ORM y Persistencia:** SQLAlchemy 2.0 ORM con sesiones inyectadas mediante `Depends(get_db)`.
-* **Documentación API:** OpenAPI / Swagger automático en `/docs` (protegido o deshabilitado en producción pública si se requiere privacidad).
+* **Documentación API:** OpenAPI / Swagger automático en `/docs`.
 
 ---
 
 ## 🔒 2. Reglas de Arquitectura y Seguridad
 
-1. **Protección de Web Privada:**
-   * Todas las rutas administrativas (`/api/admin/*`) deben exigir autenticación válida (JWT o cookie `HttpOnly` con duración cómoda para móvil) antes de ejecutarse.
-   * Las únicas rutas públicas permitidas sin sesión son `/api/health`, `/api/auth/login` y, si se habilita, `/api/public/catalogo` (que jamás debe retornar costos de compra, márgenes ni deudas de vecinos).
+1. **Autenticación por Magic Link (Web Privada):**
+   * Todas las rutas `/api/admin/*` exigen una sesión JWT válida enviada por cookie `HttpOnly` (`avila_session`) o cabecera Bearer.
+   * Las únicas rutas sin sesión son `/api/health`, `POST /api/auth/magic-link`, `GET /api/auth/verify` y `POST /api/auth/logout`.
+   * El endpoint de Magic Link nunca revela si un correo es válido o no en producción; genera tokens criptográficos de un solo uso (`secrets.token_urlsafe(32)`) guardados como hash SHA-256 con expiración de 15 minutos, y solo retorna `dev_magic_link` en modo `APP_ENV=local` sin SMTP configurado.
 2. **Códigos HTTP y Serialización Estricta:**
    * Declarar siempre `status_code` en cada decorador (`200`, `201`, `204`) y usar `response_model` para evitar fugas accidentales de columnas internas.
    * Capturar errores esperados y devolver `HTTPException` con mensajes claros en español; nunca exponer trazas 500 crudas al cliente.
-3. **Transaccionalidad Atómica (ACID):**
-   * Operaciones compuestas (registrar venta + descontar inventario + crear asiento contable; o cobrar deuda + actualizar saldo bancario + registrar impacto en Capital/Ganancia) deben ejecutarse dentro de una sola transacción con bloqueo de filas (`with_for_update()`) cuando aplique, haciendo `db.commit()` solo si todo tiene éxito y `db.rollback()` ante cualquier error.
-4. **Integración Asíncrona de Tasas BCV (USD y EUR):**
-   * Consultar la API externa de tasas BCV usando `httpx.AsyncClient` con timeout estricto (`timeout <= 8.0`).
-   * Persistir la última tasa válida en base de datos para que la app siga funcionando aunque la API externa esté caída, y exponer un endpoint de **ajuste/override manual** de tasa USD/EUR.
+3. **Transaccionalidad Atómica (ACID) y Regla Capital-First:**
+   * Registrar venta/fiado (descuento inmediato de stock físico) y cobrar deuda (conciliación 1:1 en billetera + segregación Capital-First sin ganancia negativa) deben ejecutarse en una sola transacción atómica (`db.commit()` / `db.rollback()`).
+4. **Motor Asíncrono de Tasas (BCV USD, BCV EUR, Lunes en Fin de Semana y USDT):**
+   * Consultar con `httpx.AsyncClient` (`timeout <= 8.0`): scraping oficial de `bcv.org.ve` (capturando tasa USD, EUR y `fecha_valor_bcv` del lunes los fines de semana), respaldo con `ve.dolarapi.com` y referencia USDT vía Binance P2P / paralelo.
+   * Persistir la última tasa válida en BD (actualización automática 1 vez por día calendario) y permitir **override manual** inmediato.
 5. **Cero Valores Sensibles Hardcodeados:**
-   * Credenciales de BD, clave secreta JWT, credenciales del dueño y datos reales de Pago Móvil (banco, cédula, teléfono) deben cargarse desde variables de entorno (`os.getenv` / `BaseSettings`) o configuración persistida bajo sesión autenticada.
+   * Credenciales de BD, `JWT_SECRET_KEY`, `ADMIN_EMAIL`, `NEGOCIO_WHATSAPP`, SMTP y datos iniciales de Pago Móvil deben cargarse exclusivamente vía `BaseSettings` desde `.env`.

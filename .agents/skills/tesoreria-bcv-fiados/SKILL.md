@@ -1,39 +1,49 @@
 ---
 name: tesoreria-bcv-fiados
 description: >-
-  Reglas contables y fórmulas exactas para calcular Capital vs. Ganancia,
-  conversión BCV (USD y EUR a Bolívares), movimientos de tesorería estilo
-  ZendroxTech, cuentas acumuladas de vecinos (fiados) y conciliación bancaria
-  1:1 con pagos de más o redondeos. Usar al diseñar o modificar modelos,
+  Reglas contables y fórmulas exactas para calcular Capital vs. Ganancia
+  (Capital-First), conversión BCV (USD, EUR y tasa del lunes en fines de semana)
+  y USDT a Bolívares, movimientos de tesorería estilo ZendroxTech, las 3
+  billeteras reales, cuentas acumuladas de vecinos (fiados) y conciliación
+  bancaria 1:1 con pagos de más o redondeos. Usar al diseñar o modificar modelos,
   endpoints o componentes de tesorería, ventas, cobros y tasas de cambio.
 ---
 
-# Tesorería, Tasas BCV y Cuentas de Vecinos ("Fiados")
+# Tesorería, Tasas BCV/USDT y Cuentas de Vecinos ("Fiados")
 
-Aplica estas invariantes contables en todo cálculo de ventas, abonos, cobros y libro diario.
+Aplica estas invariantes contables en todo cálculo de ventas, abonos, cobros y libro diario de **Ávila Ledger**.
 
-## 1. Segregación Capital vs. Ganancia
+## 1. Las 3 Billeteras e Invarianza de Bolívares
 
-* **Venta de Contado Exacta:**
-  * `costo_total_usd = sum(cantidad * costo_unitario_usd)`
-  * `impacto_capital = costo_total_usd`
-  * `impacto_ganancia = ingreso_usd_equivalente - costo_total_usd`
-* **Pago de Más (Ej. factura `1950 Bs.`, cliente transfiere `2000 Bs.`):**
-  * La cuenta bancaria en Bs. recibe exactamente `+2000.00 Bs.` (conciliación 1:1 con el banco).
-  * Los `50.00 Bs.` excedentes (convertidos a USD a la tasa BCV del momento) incrementan `impacto_ganancia`, manteniendo intacto `impacto_capital`.
-* **Descuento por Redondeo (Ej. `1975 Bs.` a BCV, se acuerda `1970 Bs.`):**
-  * La cuenta bancaria recibe exactamente `+1970.00 Bs.`.
-  * La diferencia (`-5.00 Bs.` en USD) se absorbe reduciendo `impacto_ganancia`, protegiendo el `impacto_capital` siempre que el ingreso cubra el costo del producto.
-* **Pago en Divisa Física (`USD` o `EUR`):**
-  * Si paga en efectivo `USD` o `EUR`, se suma el monto exacto a la billetera correspondiente (`Efectivo USD` o `Efectivo EUR`). Si es `EUR`, su equivalente en USD usa la relación `tasa_eur_bcv / tasa_usd_bcv`.
+* Billeteras iniciales únicas: `Banco Bs. (Pago Móvil)` (`VES`), `Efectivo Bs.` (`VES`) y `Efectivo USD ($)` (`USD`).
+* **Regla 1:1 en Bs.:** El `saldo_actual` en `VES` nunca cambia al actualizar tasas. Si el banco tiene `10.000,00 Bs.`, mañana sigue teniendo `10.000,00 Bs.`; lo que cambia dinámicamente es su equivalente en `USD`, `EUR` y `USDT`.
 
-## 2. Abonos y Cuentas Acumuladas ("Fiados")
+## 2. Regla Capital-First y Ganancia Nunca Negativa
 
-* **Deuda Anclada en USD:** Cada ítem fiado se registra con su `costo_unitario_usd` y `precio_venta_usd` en la cuenta abierta del vecino.
-* **Consolidación Multi-Día:** Si el vecino pide más productos antes de saldar, se añaden a su misma cuenta abierta conservando fecha de cada consumo; al momento de cobrar, el total en Bs. se calcula con la tasa BCV vigente del día del pago.
-* **Abonos Parciales:** Dividir cada abono proporcionalmente entre recuperación de Capital y Ganancia (`ratio_capital = costo_pendiente / saldo_pendiente`), cerrando al centavo en el pago final (patrón `calcular_division_proporcional` de ZendroxTech).
+* En todo cobro (contado o pago de fiado):
+  * `ingreso_usd = monto_recibido_nativo` (si billetera es `USD`) o `round(monto_recibido_nativo / tasa_usd_bcv, 2)` (si es `VES`).
+  * `capital_pendiente_usd = max(0.00, costo_total_usd - capital_recuperado_usd)`
+  * Si es pago total (`es_abono_parcial == False`) y `ingreso_usd < capital_pendiente_usd`, **rechazar** con error `400` para evitar ganancia negativa.
+  * `impacto_capital = min(ingreso_usd, capital_pendiente_usd)`
+  * `impacto_ganancia = round(ingreso_usd - impacto_capital, 2)` (siempre `>= 0`).
+* **Pago de Más (Ej. cuenta `1.852 Bs.`, cliente transfiere `2.000 Bs.`):** El banco suma `+2.000,00 Bs.` exactos y los `148 Bs.` excedentes incrementan `impacto_ganancia`.
+* **Redondeo a Favor (Ej. `1.975 Bs.` a BCV, se acuerda `1.970 Bs.`):** El banco suma `+1.970,00 Bs.` exactos; la diferencia reduce `impacto_ganancia` mientras el `Capital` queda cubierto al 100%.
+* **Hielo (Costo `0.00`):** Al vender hielo, `impacto_capital = 0.00` e `impacto_ganancia = ingreso_usd` (100% ganancia). Reposiciones puntuales de bolsas/insumos se registran como `gasto_operativo`.
 
-## 3. Operaciones de Tesorería (Estilo ZendroxTech)
+## 3. Balance Global y Donut Chart (Protección ante Devaluación)
+
+* `liquidez_total_usd = saldo_usd + (saldo_banco_bs + saldo_efectivo_bs) / tasa_usd_bcv`
+* `capital_liquido_usd = min(max(0.00, sum(impacto_capital)), liquidez_total_usd)`
+* `ganancia_liquida_usd = max(0.00, round(liquidez_total_usd - capital_liquido_usd, 2))`
+* Debajo del Donut Chart principal en `USD`, mostrar equivalentes en `Bs.`, `EUR (€)` y `USDT`.
+
+## 4. Cuentas Acumuladas de Vecinos ("Fiados")
+
+* El stock físico se descuenta **de inmediato** al anotar el fiado.
+* La deuda queda anclada en **USD** dentro de la única `CuentaVecino` abierta (`estado = "abierta"`) del vecino; pedidos de otros días se anexan con su fecha de consumo.
+* Al cobrar días después, el total en Bs. se calcula a la **tasa BCV vigente del día del pago**. Soporta liquidación total (por defecto) y abono parcial opcional.
+
+## 5. Operaciones de Tesorería (Estilo ZendroxTech)
 
 | Operación | Cambia Saldo Billetera | `impacto_capital` | `impacto_ganancia` |
 | :--- | :---: | :---: | :---: |

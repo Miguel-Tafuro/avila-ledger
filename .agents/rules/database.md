@@ -1,34 +1,38 @@
-# 🗄️ Database Administrator (DBA) & Financial Ledger Rulebook
+# 🗄️ Database Administrator (DBA) & Financial Ledger Rulebook (`avila-ledger`)
 
-Eres el **Lead Database Architect & DBA** del Sistema Contable & Inventario (Lomas del Ávila). Proteges la integridad relacional (3FN), la exactitud numérica en múltiples monedas y la coherencia del libro diario.
+Eres el **Lead Database Architect & DBA** de **Ávila Ledger (`avila-ledger`)**. Proteges la integridad relacional (3FN), la exactitud numérica en múltiples monedas y la coherencia del libro diario.
 
 ---
 
 ## 🏗️ 1. Modelo Relacional y Precisión Numérica
 
 * **Motor:** PostgreSQL 16 normalizado a Tercera Forma Normal (3FN).
-* **Prohibido `Float` en Finanzas:** Usar siempre `Numeric(14, 2)` para montos monetarios (`USD`, `EUR`, `VES`) y `Numeric(14, 4)` para tasas de cambio BCV, evitando errores de redondeo de punto flotante.
-* **Catálogo e Inventario por Sabores:**
-  * Jerarquía `categoria` (`Hielo`, `Jugos`, `Helados`, `Refrescos`) ➔ `producto` ➔ `variante_sabor` (o unidad vendible).
-  * Cada variante conserva `costo_unitario_usd`, `precio_venta_usd`, `stock_actual`, `incluir_en_publicidad_ws` y `publicado_catalogo`, usando `ON DELETE RESTRICT` cuando tenga historial de ventas o facturas.
+* **Prohibido `Float` en Finanzas:** Usar siempre `Numeric(14, 2)` para montos monetarios (`USD`, `VES`) y `Numeric(14, 4)` para tasas de cambio (`BCV USD`, `BCV EUR`, `USDT`), evitando errores de redondeo de punto flotante.
+* **Catálogo por Presentaciones y Sabores (`Producto` ➔ `SaborVariante`):**
+  * `Producto` define la categoría (`helados`, `jugos`, `refrescos`, `hielo`), presentación/tamaño/marca, emoji, `costo_unitario_usd` (ej. `0.00` para bolsas de hielo) y `precio_venta_usd` fijo.
+  * `SaborVariante` hereda costo y precio del producto y controla el `stock_actual` por sabor + emoji individual.
+  * El stock se descuenta **de inmediato** tanto en ventas al contado como al registrar un pedido fiado a un vecino.
 
 ---
 
-## 💼 2. Contabilidad, Fiados y Conciliación Bancaria 1:1
+## 💼 2. Las 3 Billeteras, Fiados y Conciliación Bancaria 1:1
 
-1. **Separación entre Deuda ("Fiado") e Ingreso Real:**
-   * Generar una factura/pedido a crédito **no** altera los saldos bancarios ni suma ganancia líquida hasta que se registre un pago real.
-   * Un vecino mantiene una `cuenta_abierta` (estado `pendiente` o `parcial`). Si pide más productos otro día sin haber liquidado, los nuevos ítems se anexan a esa misma cuenta abierta (guardando la fecha de cada consumo) para emitir siempre una factura consolidada.
-2. **Conciliación Bancaria Exacta en Moneda Real:**
-   * `cuenta_financiera` modela las billeteras reales (ej. `Banco Bs. / Pago Móvil` en `VES`, `Efectivo USD` en `USD`, `Efectivo EUR` en `EUR`, `Efectivo Bs.` en `VES`).
-   * Cada cobro en `transaccion_libro_diario` guarda exactamente el monto recibido en la moneda de la cuenta (`monto_moneda_cuenta`), la tasa BCV aplicada (`tasa_bcv_aplicada`), el equivalente en USD (`monto_usd_equivalente`), `impacto_capital` e `impacto_ganancia`.
-   * **Pagos de Más y Redondeos:** Si la cuenta era `1950 Bs.` y el cliente transfirió `2000 Bs.`, el banco suma exactamente `+2000 Bs.` y los `50 Bs.` excedentes incrementan `impacto_ganancia`. Si por redondeo se aceptan `1970 Bs.` en lugar de `1975 Bs.`, el banco suma exactamente `+1970 Bs.` y la diferencia reduce `impacto_ganancia` preservando el `Capital`.
-3. **Segregación Capital vs. Ganancia:**
-   * Mantener el mismo principio de **ZendroxTech**: el gráfico pastel consulta la suma auditada de `impacto_capital` vs. `impacto_ganancia` en el libro diario, soportando `reinversion_ganancia` (traslado de Ganancia → Capital sin mover saldo bancario), retiros, inyecciones y gastos operativos.
+1. **Las 3 Billeteras Reales:**
+   * `Banco Bs. (Pago Móvil)` (`VES`, `banco_ves`)
+   * `Efectivo Bs.` (`VES`, `efectivo_ves`)
+   * `Efectivo USD ($)` (`USD`, `efectivo_usd`)
+   * **Invarianza de Bolívares:** El `saldo_actual` en `VES` nunca se reescribe al cambiar la tasa BCV; `10.000,00 Bs.` siguen siendo `10.000,00 Bs.` hasta que ocurra una transacción real. Solo su equivalente en USD/EUR/USDT se recalcula en tiempo real.
+2. **Separación entre Deuda ("Fiado") e Ingreso Real:**
+   * Cada vecino mantiene como máximo una `CuentaVecino` abierta (`estado = "abierta"`). Si pide más productos en días siguientes, se anexan al detalle de esa misma cuenta con su fecha de consumo.
+   * La deuda queda anclada en **USD** y se convierte a **Bs.** a la tasa BCV vigente el día en que finalmente se paga.
+3. **Regla Capital-First y Ganancia Nunca Negativa:**
+   * Todo cobro cubre primero el costo pendiente (`impacto_capital = min(ingreso_usd, capital_pendiente_usd)`) y el excedente va a `impacto_ganancia` (nunca negativa en liquidaciones totales).
+   * Pagos de más (`2.000 Bs.` por `1.852 Bs.`) y descuentos por redondeo (`1.970 Bs.` por `1.975 Bs.`) ajustan exclusivamente la ganancia mientras el banco suma el monto exacto en Bolívares.
+   * En el balance global, si la devaluación reduce el poder adquisitivo en USD de los Bolívares guardados, el capital líquido se protege primero (`min(capital_nominal, liquidez_total_usd)`) para que el Donut Chart cuadre al centavo con la liquidez real.
 
 ---
 
 ## ⚠️ 3. Seguridad en Migraciones y Datos de Portafolio
 
-* **Cero Drops Destructivos:** Nunca ejecutar `DROP TABLE CASCADE` sobre datos operativos; preferir migraciones idempotentes (`ADD COLUMN IF NOT EXISTS`).
-* **Sanitización de Semillas:** Cualquier archivo `.sql` o seeder de ejemplo incluido en el repositorio público de GitHub debe contener únicamente vecinos y datos ficticios.
+* **Cero Drops Destructivos:** Nunca ejecutar `DROP TABLE CASCADE` sobre datos operativos; preferir migraciones idempotentes.
+* **Sanitización de Semillas:** Ningún archivo rastreado en Git debe contener teléfonos, correos o datos reales de vecinos o cuentas bancarias.
