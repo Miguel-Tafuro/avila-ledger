@@ -20,6 +20,7 @@ from app.seed import run_seed
 
 @pytest.fixture()
 def client():
+    engine.dispose()
     if os.path.exists("test_avila_ledger.db"):
         os.remove("test_avila_ledger.db")
     Base.metadata.drop_all(bind=engine)
@@ -45,6 +46,7 @@ def client():
         yield tc
 
     Base.metadata.drop_all(bind=engine)
+    engine.dispose()
     if os.path.exists("test_avila_ledger.db"):
         os.remove("test_avila_ledger.db")
 
@@ -223,12 +225,17 @@ def test_fiado_consolidado_descuenta_stock_y_cobra_a_tasa_del_dia(client):
     banco_id = next(c["id"] for c in bal_mid["cuentas"] if c["tipo"] == "banco_ves")
     pago = client.post(
         f"/api/admin/fiados/{cuenta['id']}/pagar",
-        json={"id_cuenta_destino": banco_id, "monto_recibido_nativo": 400, "es_abono_parcial": False},
+        json={
+            "pagos": [{"id_cuenta_destino": banco_id, "monto_recibido_nativo": 400, "referencia_pago": "REF-1001"}],
+            "es_abono_parcial": False,
+        },
     )
     assert pago.status_code == 200
     assert pago.json()["estado_cuenta"] == "pagada"
     assert pago.json()["impacto_capital_usd"] == 2.20  # 2 * $1.10 costo
     assert pago.json()["impacto_ganancia_usd"] == 1.44  # (400/110 = 3.64) - 2.20
+    assert len(pago.json()["pagos"]) == 1
+    assert pago.json()["pagos"][0]["referencia_pago"] == "REF-1001"
 
 
 def test_whatsapp_publicidad_oculta_sabores_agotados(client):
@@ -244,3 +251,226 @@ def test_whatsapp_publicidad_oculta_sabores_agotados(client):
     assert "Fresa rellena" not in pub["mensaje"]
     assert "Brownie relleno" in pub["mensaje"]
     assert "Torta helada" in pub["mensaje"]
+
+
+def test_soft_delete_producto_y_sabor_preserva_historial(client):
+    vec = client.post("/api/admin/vecinos", json={"nombre": "Elena Historial"}).json()
+    productos = client.get("/api/admin/inventario/productos").json()
+    paletas = next(p for p in productos if "Paletas" in p["nombre"])
+    fresa = next(s for s in paletas["sabores"] if "Fresa" in s["nombre_sabor"])
+    jugo = next(p for p in productos if p["categoria"] == "jugos")
+    jugo_naranja = jugo["sabores"][0]
+
+    # Validar ajuste de stock con @field_validator (delta=0 rechazado, +1 aceptado)
+    bad_delta = client.patch(f"/api/admin/inventario/sabores/{fresa['id']}/stock", json={"delta": 0})
+    assert bad_delta.status_code == 422
+    ok_delta = client.patch(f"/api/admin/inventario/sabores/{fresa['id']}/stock", json={"delta": 1})
+    assert ok_delta.status_code == 200
+    assert ok_delta.json()["stock_actual"] == fresa["stock_actual"] + 1
+
+    # Crear fiado histórico que referencia ambos sabores antes de eliminarlos lógicamente
+    f = client.post(
+        "/api/admin/fiados/agregar",
+        json={
+            "id_vecino": vec["id"],
+            "items": [
+                {"id_sabor_variante": fresa["id"], "cantidad": 1},
+                {"id_sabor_variante": jugo_naranja["id"], "cantidad": 1},
+            ],
+        },
+    )
+    assert f.status_code == 201
+
+    # Borrado lógico de un sabor
+    del_sabor = client.delete(f"/api/admin/inventario/sabores/{fresa['id']}")
+    assert del_sabor.status_code == 204
+    # Reintentar borrar el mismo sabor devuelve 404
+    assert client.delete(f"/api/admin/inventario/sabores/{fresa['id']}").status_code == 404
+
+    # Borrado lógico de un producto completo
+    del_prod = client.delete(f"/api/admin/inventario/productos/{jugo['id']}")
+    assert del_prod.status_code == 204
+
+    # Ya no aparecen en catálogo activo ni en publicidad WhatsApp
+    prods_activos = client.get("/api/admin/inventario/productos").json()
+    assert all(p["id"] != jugo["id"] for p in prods_activos)
+    paletas_now = next(p for p in prods_activos if p["id"] == paletas["id"])
+    assert all(s["id"] != fresa["id"] for s in paletas_now["sabores"])
+
+    pub = client.get("/api/admin/whatsapp/publicidad").json()
+    assert "Fresa rellena" not in pub["mensaje"]
+
+    # No se puede vender ni reponer un sabor borrado lógicamente
+    r_vender_borrado = client.post(
+        "/api/admin/fiados/agregar",
+        json={"id_vecino": vec["id"], "items": [{"id_sabor_variante": fresa["id"], "cantidad": 1}]},
+    )
+    assert r_vender_borrado.status_code == 404
+    r_reponer_borrado = client.post(
+        "/api/admin/inventario/reponer",
+        json={"id_sabor_variante": fresa["id"], "cantidad": 5, "origen": "carga_directa"},
+    )
+    assert r_reponer_borrado.status_code == 404
+
+    # El fiado histórico se mantiene intacto
+    fiados = client.get("/api/admin/fiados?estado=abierta").json()
+    cuenta_elena = next(c for c in fiados if c["id_vecino"] == vec["id"])
+    assert len(cuenta_elena["detalles"]) == 2
+    assert cuenta_elena["saldo_pendiente_usd"] == 3.10
+
+
+def test_flujo_unificado_cliente_eventual_y_cobro_inmediato(client):
+    client.put("/api/admin/tasas/manual", json={"tasa_usd_bcv": 100, "tasa_eur_bcv": 108})
+    productos = client.get("/api/admin/inventario/productos").json()
+    torta = next(p for p in productos if "Torta" in p["nombre"])
+    torta_sabor = torta["sabores"][0]
+    hielo = next(p for p in productos if p["categoria"] == "hielo")
+    hielo_sabor = hielo["sabores"][0]
+    stock_torta_ini = torta_sabor["stock_actual"]
+    stock_hielo_ini = hielo_sabor["stock_actual"]
+
+    # Factura 1: cliente eventual con nombre rápido ($2.00, costo $1.20)
+    ev1 = client.post(
+        "/api/admin/fiados/agregar",
+        json={
+            "es_cliente_eventual": True,
+            "cliente_eventual_nombre": "Visitante Piso 2",
+            "items": [{"id_sabor_variante": torta_sabor["id"], "cantidad": 1}],
+        },
+    )
+    assert ev1.status_code == 201
+    c1 = ev1.json()
+    assert c1["es_cliente_eventual"] is True
+    assert c1["vecino_nombre"] == "Visitante Piso 2"
+    assert c1["saldo_pendiente_usd"] == 2.00
+
+    # Factura 2: segundo cliente eventual sin nombre -> NO se fusiona con Factura 1
+    ev2 = client.post(
+        "/api/admin/fiados/agregar",
+        json={
+            "es_cliente_eventual": True,
+            "items": [{"id_sabor_variante": hielo_sabor["id"], "cantidad": 1}],
+        },
+    )
+    assert ev2.status_code == 201
+    c2 = ev2.json()
+    assert c2["id"] != c1["id"]
+    assert c2["es_cliente_eventual"] is True
+    assert c2["vecino_nombre"] == "Cliente eventual"
+
+    # El registro interno de cliente eventual no contamina el listado de vecinos guardados
+    assert client.get("/api/admin/vecinos").json() == []
+
+    # Stock descontado al instante para ambas facturas
+    prods_after = client.get("/api/admin/inventario/productos").json()
+    assert next(p for p in prods_after if p["id"] == torta["id"])["sabores"][0]["stock_actual"] == stock_torta_ini - 1
+    assert next(p for p in prods_after if p["id"] == hielo["id"])["sabores"][0]["stock_actual"] == stock_hielo_ini - 1
+
+    # Recibo listo para copiar/WhatsApp
+    recibo = client.get(f"/api/admin/fiados/{c1['id']}/factura").json()
+    assert "Visitante Piso 2" in recibo["mensaje"]
+    assert recibo["total_usd"] == 2.00
+    assert recibo["total_ves"] == 200.00
+
+    # Cobro inmediato ("Registrar Pago ahora") sobre Factura 1
+    bal_ini = client.get("/api/admin/tesoreria/balance").json()
+    usd_id = next(c["id"] for c in bal_ini["cuentas"] if c["tipo"] == "efectivo_usd")
+    pago = client.post(
+        f"/api/admin/fiados/{c1['id']}/pagar",
+        json={"pagos": [{"id_cuenta_destino": usd_id, "monto_recibido_nativo": 2.00}], "es_abono_parcial": False},
+    )
+    assert pago.status_code == 200
+    assert pago.json()["estado_cuenta"] == "pagada"
+    assert pago.json()["impacto_capital_usd"] == 1.20
+    assert pago.json()["impacto_ganancia_usd"] == 0.80
+
+    # Solo Factura 2 sigue abierta en Por Cobrar / Fiados
+    abiertas = client.get("/api/admin/fiados?estado=abierta").json()
+    assert [c["id"] for c in abiertas] == [c2["id"]]
+
+
+def test_pago_mixto_multiples_billeteras_capital_first(client):
+    # Tasa BCV = 100.00 Bs/USD
+    client.put("/api/admin/tasas/manual", json={"tasa_usd_bcv": 100, "tasa_eur_bcv": 108})
+    bal_ini = client.get("/api/admin/tesoreria/balance").json()
+    banco_id = next(c["id"] for c in bal_ini["cuentas"] if c["tipo"] == "banco_ves")
+    usd_id = next(c["id"] for c in bal_ini["cuentas"] if c["tipo"] == "efectivo_usd")
+
+    productos = client.get("/api/admin/inventario/productos").json()
+    torta = next(p for p in productos if "Torta" in p["nombre"])
+    torta_sabor = torta["sabores"][0]
+
+    # Generar factura por 1 Torta helada ($2.00, costo $1.20)
+    cuenta = client.post(
+        "/api/admin/fiados/agregar",
+        json={
+            "es_cliente_eventual": True,
+            "cliente_eventual_nombre": "Pago Mixto Test",
+            "items": [{"id_sabor_variante": torta_sabor["id"], "cantidad": 1}],
+        },
+    ).json()
+
+    # 1. Rechazar liquidación total mixta por debajo del capital ($0.50 USD + 50 Bs = $1.00 < $1.20)
+    bad = client.post(
+        f"/api/admin/fiados/{cuenta['id']}/pagar",
+        json={
+            "pagos": [
+                {"id_cuenta_destino": usd_id, "monto_recibido_nativo": 0.50},
+                {"id_cuenta_destino": banco_id, "monto_recibido_nativo": 50.00},
+            ],
+            "es_abono_parcial": False,
+        },
+    )
+    assert bad.status_code == 400
+
+    # 2. Pago mixto válido con sobrepago en Bs.: $1.00 Efectivo USD + 110.00 Bs. Banco Bs. ($1.10) = $2.10
+    ok = client.post(
+        f"/api/admin/fiados/{cuenta['id']}/pagar",
+        json={
+            "pagos": [
+                {"id_cuenta_destino": usd_id, "monto_recibido_nativo": 1.00},
+                {"id_cuenta_destino": banco_id, "monto_recibido_nativo": 110.00, "referencia_pago": "PM-88421"},
+            ],
+            "es_abono_parcial": False,
+        },
+    )
+    assert ok.status_code == 200
+    body = ok.json()
+    assert body["estado_cuenta"] == "pagada"
+    assert body["saldo_pendiente_usd"] == 0.0
+    assert body["moneda_recibida"] == "MIXTO"
+    assert body["ingreso_usd_equivalente"] == 2.10
+    assert body["impacto_capital_usd"] == 1.20
+    assert body["impacto_ganancia_usd"] == 0.90  # $0.80 margen + $0.10 sobrepago
+    assert len(body["pagos"]) == 2
+    assert round(sum(p["impacto_capital_usd"] for p in body["pagos"]), 2) == 1.20
+    assert round(sum(p["impacto_ganancia_usd"] for p in body["pagos"]), 2) == 0.90
+
+    # Verificar saldos exactos 1:1 en billeteras y Libro Diario auditable
+    bal_after = client.get("/api/admin/tesoreria/balance").json()
+    b_usd = next(c for c in bal_after["cuentas"] if c["tipo"] == "efectivo_usd")
+    b_ves = next(c for c in bal_after["cuentas"] if c["tipo"] == "banco_ves")
+    assert b_usd["saldo_actual"] == 1.00
+    assert b_ves["saldo_actual"] == 110.00
+    assert bal_after["capital_liquido_usd"] == 1.20
+    assert bal_after["ganancia_liquida_usd"] == 0.90
+
+    movs = client.get("/api/admin/tesoreria/movimientos").json()
+    pagos_mov = [m for m in movs if m["tipo_movimiento"] == "pago_fiado"]
+    assert len(pagos_mov) == 2
+    assert any(m["referencia_pago"] == "PM-88421" and m["monto_moneda_cuenta"] == 110.00 for m in pagos_mov)
+
+    # 3. Verificar Comprar / Surtir desde Tesorería (cubre ruta reponer con bloqueo)
+    rep = client.post(
+        "/api/admin/inventario/reponer",
+        json={
+            "id_sabor_variante": torta_sabor["id"],
+            "cantidad": 2,
+            "origen": "compra_tesoreria",
+            "id_cuenta_origen": usd_id,
+            "monto_pagado_nativo": 1.00,
+            "afecta_a": "capital",
+        },
+    )
+    assert rep.status_code == 200
+    assert rep.json()["stock_actual"] == torta_sabor["stock_actual"] + 1  # -1 vendido + 2 comprados
