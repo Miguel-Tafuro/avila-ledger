@@ -1,18 +1,18 @@
-# Especificación v1.1 — Ávila Ledger (`avila-ledger`)
+# Especificación v1.2 — Ávila Ledger (`avila-ledger`)
 
 > Documento vivo de arquitectura y reglas de negocio para el Sistema Contable, Tesorería, Inventario y Facturación (**Lomas del Ávila**).
 
 ---
 
-## 1. Alcance de la Versión 1.1 (v1.1) y Roadmap v2
+## 1. Alcance de la Versión 1.2 (v1.2) y Roadmap v2
 
-* **v1 / v1.1 (Entrega actual):**
+* **v1 / v1.1 / v1.2 (Entrega actual):**
   1. Autenticación privada sin contraseña mediante **Magic Link** (`ADMIN_EMAIL` vía `.env`).
-  2. **Tesorería estilo ZendroxTech** con gráfico Donut (**Capital vs. Ganancia** en USD BCV), equivalentes en **Bolívares (Bs.)**, **Euros (€)** y **USDT**, **3 billeteras reales** (`Banco Bs.`, `Efectivo Bs.`, `Efectivo USD`) e historial de Libro Diario.
+  2. **Tesorería estilo ZendroxTech** con gráfico Donut (**Capital vs. Ganancia** en USD BCV), equivalentes en **Bolívares (Bs.)**, **Euros (€)** y **USDT**, **3 billeteras reales** (`Banco Bs.`, `Efectivo Bs.`, `Efectivo USD`), retiros/gastos en **1 pago o 2 partes (Pago Móvil + Comisión)** con suma automática exacta e historial de Libro Diario.
   3. **Motor de Tasas BCV & USDT:** scraping oficial de `bcv.org.ve` (capturando la tasa del lunes durante sábados/domingos vía `fecha_valor_bcv`), respaldo con `ve.dolarapi.com`, referencia **USDT** vía Binance P2P y edición manual.
-  4. **Facturero Unificado (v1.1):** un solo flujo ágil para armar el pedido, elegir el destinatario (vecino guardado, registro rápido inline o **Cliente eventual / Venta rápida**) y seleccionar el perfil de **Pago Móvil** sin pedir referencia adelantada. El botón **Generar Factura** descuenta el stock de inmediato, abre la cuenta en **Por Cobrar / Fiados** y muestra el recibo WhatsApp listo con botón directo **"✅ Registrar Pago ahora"**.
+  4. **Facturero Unificado + Delivery + Regalo/Consumo Propio (v1.2):** un solo flujo ágil para armar el pedido, elegir el destinatario (vecino guardado, registro rápido inline, **Cliente eventual / Venta rápida**, o **`🎁 Regalo / Propio`**), activar opcionalmente **🛵 Delivery con precio personalizado en USD** (reflejado como línea propia en la factura y 100% ganancia) y seleccionar el perfil de **Pago Móvil**. El botón **Generar Factura** descuenta el stock de inmediato, abre la cuenta en **Por Cobrar / Fiados** y muestra el recibo WhatsApp listo con **"✅ Registrar Pago ahora"**. En modo **Regalo / Propio**, se descuenta el stock y el costo pasa automáticamente de **Ganancia → Capital** sin mover billeteras reales.
   5. **Pagos Mixtos Multi-Billetera (v1.1):** un mismo cobro admite múltiples billeteras (por ejemplo `Efectivo USD` + `Banco Bs.`), sumando 1:1 cada moneda nativa a su billetera, calculando el faltante sugerido en vivo y aplicando **Capital-First** sobre el total combinado en USD con asientos auditables en Libro Diario.
-  6. **Inventario Completo y Publicidad WhatsApp (v1.1):** creación, edición y **borrado lógico (`activo = False`)** de productos y sabores sin alterar el historial contable; toggle `WS` visible únicamente en productos publicitables; distinción clara entre ajuste rápido de **conteo físico** (`-` / `+`, sin mover dinero) y **Comprar / Surtir** lotes (con descuento opcional en Tesorería); generador automático de anuncios sin sabores agotados y gestión de múltiples perfiles de **Pago Móvil**.
+  6. **Inventario Multi-Sabor por Lote y Publicidad WhatsApp (v1.2):** creación, edición y **borrado lógico (`activo = False`)** de productos y sabores; **Comprar / Surtir Lote** a nivel de producto para ingresar cantidades de varios sabores en un solo pago desde Tesorería (+ comisión Pago Móvil opcional); toggle `WS` visible solo en productos publicitables; ajuste rápido `-` / `+` reservado a conteo físico (sin mover dinero); generador automático de anuncios sin sabores agotados y múltiples perfiles de **Pago Móvil**.
 * **v2 (Planificado):**
   * Catálogo público de solo lectura (`/catalogo`) para consulta de clientes con precios y sabores disponibles en tiempo real.
 
@@ -29,7 +29,9 @@
    * En pagos mixtos, el capital recuperado se reparte secuencialmente en asientos individuales por billetera en `TransaccionLibroDiario` manteniendo suma exacta al centavo.
 3. **Protección del Capital ante Devaluación:** En el balance global, la liquidez real consolidada en USD cubre primero el capital acumulado (`min(capital_nominal, liquidez_total_usd)`) y el resto representa la ganancia líquida real en USD.
 4. **Hielo con Costo Cero:** Las bolsas de hielo congeladas en casa tienen `costo_unitario_usd = 0.00`, por lo que el 100% de su ingreso entra a Ganancia; compras puntuales de bolsas o insumos se registran como `gasto_operativo` o `compra_inventario`.
-5. **Bloqueos Transaccionales Seguros en PostgreSQL 16 (v1.1):** Toda consulta con carga ansiosa (`joinedload`) y bloqueo de fila especifica explícitamente la tabla principal (`.with_for_update(of=models.<ModeloPrincipal>)`) para cumplir con PostgreSQL 16 sin errores sobre `LEFT OUTER JOIN`.
+5. **Regalo / Consumo Propio (v1.2):** Al consumir o regalar productos del inventario (`consumo_propio`), el stock se descuenta de inmediato y se registra automáticamente `impacto_capital = +costo_total_usd` e `impacto_ganancia = -costo_total_usd` sin alterar el saldo real de las billeteras, protegiendo el Capital de Trabajo.
+6. **Delivery Personalizado (v1.2):** Se almacena como línea independiente en `DetalleCuentaVecino` (`id_sabor_variante = NULL`, `costo_unitario_usd = 0.00`), sumándose al total de la factura y entrando 100% a Ganancia al cobrarse.
+7. **Bloqueos Transaccionales Seguros en PostgreSQL 16 (v1.1+):** Toda consulta con carga ansiosa (`joinedload`) y bloqueo de fila especifica explícitamente la tabla principal (`.with_for_update(of=models.<ModeloPrincipal>)`) para cumplir con PostgreSQL 16 sin errores sobre `LEFT OUTER JOIN`.
 
 ---
 
