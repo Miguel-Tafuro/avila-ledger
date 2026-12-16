@@ -16,13 +16,22 @@ Base = declarative_base()
 
 
 def ensure_schema_migrations(db_engine=engine) -> None:
-    """Aplica migraciones aditivas idempotentes (v1.1+) sin pérdida de datos."""
+    """Aplica migraciones aditivas idempotentes (v1.1 / v1.2+) sin pérdida de datos."""
     inspector = inspect(db_engine)
-    if "cuenta_vecino" in inspector.get_table_names():
+    table_names = set(inspector.get_table_names())
+
+    if "cuenta_vecino" in table_names:
         columns = {col["name"] for col in inspector.get_columns("cuenta_vecino")}
         if "etiqueta_cliente" not in columns:
             with db_engine.begin() as conn:
                 conn.execute(text("ALTER TABLE cuenta_vecino ADD COLUMN etiqueta_cliente VARCHAR(120)"))
+
+    if "detalle_cuenta_vecino" in table_names and db_engine.dialect.name == "postgresql":
+        det_cols = {col["name"]: col for col in inspector.get_columns("detalle_cuenta_vecino")}
+        sabor_col = det_cols.get("id_sabor_variante")
+        if sabor_col and not sabor_col.get("nullable", True):
+            with db_engine.begin() as conn:
+                conn.execute(text("ALTER TABLE detalle_cuenta_vecino ALTER COLUMN id_sabor_variante DROP NOT NULL"))
 
 
 def get_db():

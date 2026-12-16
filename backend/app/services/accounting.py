@@ -258,6 +258,25 @@ def agregar_a_fiado_vecino(db: Session, datos: schemas.FiadoAgregarRequest) -> m
             )
         )
 
+    delivery_usd = (
+        q2(datos.delivery_usd)
+        if datos.delivery_usd is not None and Decimal(str(datos.delivery_usd)) > ZERO
+        else ZERO
+    )
+    if delivery_usd > ZERO:
+        db.add(
+            models.DetalleCuentaVecino(
+                id_cuenta_vecino=cuenta_abierta.id,
+                id_sabor_variante=None,
+                descripcion_item="🛵 Delivery",
+                cantidad=1,
+                costo_unitario_usd=ZERO,
+                precio_unitario_usd=delivery_usd,
+                subtotal_usd=delivery_usd,
+            )
+        )
+        subtotal_add = q2(subtotal_add + delivery_usd)
+
     cuenta_abierta.subtotal_usd = q2(Decimal(str(cuenta_abierta.subtotal_usd)) + subtotal_add)
     cuenta_abierta.costo_total_usd = q2(Decimal(str(cuenta_abierta.costo_total_usd)) + costo_add)
     cuenta_abierta.saldo_pendiente_usd = q2(Decimal(str(cuenta_abierta.saldo_pendiente_usd)) + subtotal_add)
@@ -265,6 +284,59 @@ def agregar_a_fiado_vecino(db: Session, datos: schemas.FiadoAgregarRequest) -> m
     db.commit()
     db.refresh(cuenta_abierta)
     return cuenta_abierta
+
+
+def registrar_consumo_propio(
+    db: Session,
+    datos: schemas.ConsumoPropioRequest,
+) -> schemas.ConsumoPropioResponse:
+    """
+    Registra un regalo o consumo propio descontando stock físico inmediato y
+    trasladando su costo exacto de Ganancia -> Capital (sin mover billeteras reales),
+    de modo que el Capital de Trabajo nunca se pierda por consumir inventario.
+    """
+    tasa = get_latest_rate(db)
+    tasa_usd = Decimal(str(tasa.tasa_usd_bcv))
+
+    resolved_items, _subtotal_venta, costo_total_usd = _consume_inventory_items(db, datos.items)
+    resumen_texto = " | ".join(f"{it['cantidad']}x {it['descripcion']}" for it in resolved_items)
+    motivo_clean = datos.motivo.strip() if datos.motivo and datos.motivo.strip() else None
+
+    if motivo_clean:
+        concepto = f"Regalo / Consumo propio ({motivo_clean}): {resumen_texto}"[:255]
+    else:
+        concepto = f"Regalo / Consumo propio: {resumen_texto}"[:255]
+
+    imp_cap = costo_total_usd
+    imp_gan = ZERO if costo_total_usd == ZERO else -costo_total_usd
+
+    asiento = models.TransaccionLibroDiario(
+        tipo_movimiento="consumo_propio",
+        moneda_operacion="USD",
+        monto_moneda_cuenta=costo_total_usd,
+        tasa_bcv_aplicada=tasa_usd,
+        monto_usd_equivalente=costo_total_usd,
+        impacto_capital=imp_cap,
+        impacto_ganancia=imp_gan,
+        concepto=concepto,
+        notas=motivo_clean,
+    )
+    db.add(asiento)
+    db.commit()
+    db.refresh(asiento)
+
+    return schemas.ConsumoPropioResponse(
+        message=(
+            f"Regalo / consumo registrado (stock descontado; Ganancia -${costo_total_usd:.2f} → Capital +${costo_total_usd:.2f})."
+            if costo_total_usd > ZERO
+            else "Regalo / consumo registrado (stock descontado; producto de costo $0.00)."
+        ),
+        id_transaccion=asiento.id,
+        costo_total_usd=float(costo_total_usd),
+        impacto_capital_usd=float(imp_cap),
+        impacto_ganancia_usd=float(imp_gan),
+        resumen_items=resumen_texto,
+    )
 
 
 def pagar_cuenta_vecino(
@@ -456,11 +528,19 @@ def registrar_movimiento_tesoreria(db: Session, datos: schemas.MovimientoTesorer
         cuenta = db.query(models.CuentaFinanciera).filter_by(id=datos.id_cuenta_origen).with_for_update().first()
         if not cuenta or not cuenta.activa:
             raise HTTPException(status_code=404, detail="Billetera origen no encontrada.")
-        if Decimal(str(cuenta.saldo_actual)) < monto:
+
+        comision = (
+            q2(datos.monto_comision)
+            if datos.monto_comision is not None and Decimal(str(datos.monto_comision)) > ZERO
+            else ZERO
+        )
+        monto_total = q2(monto + comision)
+
+        if Decimal(str(cuenta.saldo_actual)) < monto_total:
             raise HTTPException(status_code=400, detail=f"Saldo insuficiente en {cuenta.nombre}.")
 
-        cuenta.saldo_actual = q2(Decimal(str(cuenta.saldo_actual)) - monto)
-        usd_eq = native_to_usd(monto, cuenta.moneda, tasa_usd)
+        cuenta.saldo_actual = q2(Decimal(str(cuenta.saldo_actual)) - monto_total)
+        usd_eq = native_to_usd(monto_total, cuenta.moneda, tasa_usd)
 
         if datos.tipo_movimiento == "retiro_ganancia" or (
             datos.tipo_movimiento == "gasto_operativo" and datos.afecta_a == "ganancia"
@@ -469,23 +549,37 @@ def registrar_movimiento_tesoreria(db: Session, datos: schemas.MovimientoTesorer
         else:
             imp_cap, imp_gan = -usd_eq, ZERO
 
+        concepto_final = (
+            f"{datos.concepto} ({monto:.2f} + {comision:.2f} com. = {monto_total:.2f} {cuenta.moneda})"[:255]
+            if comision > ZERO
+            else datos.concepto
+        )
+
         asiento = models.TransaccionLibroDiario(
             tipo_movimiento=datos.tipo_movimiento,
             id_cuenta_origen=cuenta.id,
             moneda_operacion=cuenta.moneda,
-            monto_moneda_cuenta=monto,
+            monto_moneda_cuenta=monto_total,
             tasa_bcv_aplicada=tasa_usd,
             monto_usd_equivalente=usd_eq,
             impacto_capital=imp_cap,
             impacto_ganancia=imp_gan,
-            concepto=datos.concepto,
+            concepto=concepto_final,
             referencia_pago=datos.referencia_pago,
             notas=datos.notas,
         )
         db.add(asiento)
         db.commit()
         db.refresh(asiento)
-        return {"message": "Operación registrada en el Libro Diario.", "id_transaccion": asiento.id}
+        return {
+            "message": (
+                f"Operación registrada ({monto:.2f} + {comision:.2f} com. = {monto_total:.2f} {cuenta.moneda})."
+                if comision > ZERO
+                else "Operación registrada en el Libro Diario."
+            ),
+            "id_transaccion": asiento.id,
+            "monto_total_moneda_cuenta": float(monto_total),
+        }
 
     if datos.tipo_movimiento == "inyeccion_capital":
         if not datos.id_cuenta_destino:

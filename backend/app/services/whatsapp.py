@@ -194,9 +194,14 @@ def generar_recibo_fiado_whatsapp(
         ]
     for det in cuenta_vecino.detalles:
         fecha_str = det.fecha_consumo.strftime("%d/%m") if det.fecha_consumo else ""
-        lines.append(
-            f"• [{fecha_str}] {det.cantidad}x {det.descripcion_item} — {format_price_ve(det.subtotal_usd)}"
-        )
+        if det.id_sabor_variante is None:
+            lines.append(
+                f"• [{fecha_str}] {det.descripcion_item} — {format_price_ve(det.subtotal_usd)}"
+            )
+        else:
+            lines.append(
+                f"• [{fecha_str}] {det.cantidad}x {det.descripcion_item} — {format_price_ve(det.subtotal_usd)}"
+            )
 
     if Decimal(str(cuenta_vecino.subtotal_usd)) > saldo_usd:
         abonado = q2(Decimal(str(cuenta_vecino.subtotal_usd)) - saldo_usd)

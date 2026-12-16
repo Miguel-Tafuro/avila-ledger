@@ -30,7 +30,7 @@ async def lifespan(_app: FastAPI):
 settings = get_settings()
 app = FastAPI(
     title="Ávila Ledger API",
-    version="1.1.0",
+    version="1.2.0",
     description="API de Tesorería Capital-First, Tasas BCV/USDT, Inventario por Sabores, Facturero WhatsApp y Fiados.",
     lifespan=lifespan,
 )
@@ -51,7 +51,7 @@ app.add_middleware(
 
 @app.get("/api/health")
 def health_check():
-    return {"status": "ok", "app": "Ávila Ledger", "version": "1.1.0", "timestamp": datetime.now(timezone.utc)}
+    return {"status": "ok", "app": "Ávila Ledger", "version": "1.2.0", "timestamp": datetime.now(timezone.utc)}
 
 
 @app.post("/api/auth/magic-link", response_model=schemas.MagicLinkResponse)
@@ -373,17 +373,47 @@ def reponer_inventario(
     db: Session = Depends(get_db),
     _admin: str = Depends(auth.get_current_admin),
 ):
-    sabor = (
+    items_raw = datos.get_normalized_items()
+    qty_by_sabor = {}
+    for it in items_raw:
+        qty_by_sabor[it.id_sabor_variante] = qty_by_sabor.get(it.id_sabor_variante, 0) + it.cantidad
+
+    sorted_ids = sorted(qty_by_sabor.keys())
+    sabores_rows = (
         db.query(models.SaborVariante)
         .options(joinedload(models.SaborVariante.producto))
-        .filter_by(id=datos.id_sabor_variante)
+        .filter(models.SaborVariante.id.in_(sorted_ids))
+        .order_by(models.SaborVariante.id.asc())
         .with_for_update(of=models.SaborVariante)
-        .first()
+        .all()
     )
-    if not sabor or not sabor.activo or not sabor.producto or not sabor.producto.activo:
-        raise HTTPException(status_code=404, detail="Variante de inventario no encontrada.")
+    sabores_map = {s.id: s for s in sabores_rows}
 
-    sabor.stock_actual += datos.cantidad
+    total_unidades = 0
+    productos_nombres = []
+    detalle_sabores = []
+    sabores_actualizados = []
+
+    for sid in sorted_ids:
+        sabor = sabores_map.get(sid)
+        if not sabor or not sabor.activo or not sabor.producto or not sabor.producto.activo:
+            raise HTTPException(status_code=404, detail=f"Variante de inventario #{sid} no encontrada.")
+        qty = qty_by_sabor[sid]
+        sabor.stock_actual += qty
+        total_unidades += qty
+        if sabor.producto.nombre not in productos_nombres:
+            productos_nombres.append(sabor.producto.nombre)
+        detalle_sabores.append(f"{qty}x {sabor.nombre_sabor}")
+        sabores_actualizados.append(
+            {
+                "id_sabor_variante": sabor.id,
+                "nombre_sabor": sabor.nombre_sabor,
+                "stock_actual": sabor.stock_actual,
+            }
+        )
+
+    resumen_prod = ", ".join(productos_nombres)
+    resumen_sab = ", ".join(detalle_sabores)
 
     if datos.origen == "compra_tesoreria":
         if not datos.id_cuenta_origen or datos.monto_pagado_nativo is None:
@@ -394,40 +424,67 @@ def reponer_inventario(
         billetera = db.query(models.CuentaFinanciera).filter_by(id=datos.id_cuenta_origen).with_for_update().first()
         if not billetera or not billetera.activa:
             raise HTTPException(status_code=404, detail="Billetera origen no encontrada.")
-        monto = accounting.q2(datos.monto_pagado_nativo)
-        if Decimal(str(billetera.saldo_actual)) < monto:
+        monto_base = accounting.q2(datos.monto_pagado_nativo)
+        comision = (
+            accounting.q2(datos.monto_comision_nativo)
+            if datos.monto_comision_nativo is not None and Decimal(str(datos.monto_comision_nativo)) > accounting.ZERO
+            else accounting.ZERO
+        )
+        monto_total = accounting.q2(monto_base + comision)
+        if Decimal(str(billetera.saldo_actual)) < monto_total:
             raise HTTPException(status_code=400, detail=f"Saldo insuficiente en {billetera.nombre}.")
 
         tasa = rates.get_latest_rate(db)
         tasa_usd = Decimal(str(tasa.tasa_usd_bcv))
-        usd_eq = accounting.native_to_usd(monto, billetera.moneda, tasa_usd)
-        billetera.saldo_actual = accounting.q2(Decimal(str(billetera.saldo_actual)) - monto)
+        usd_eq = accounting.native_to_usd(monto_total, billetera.moneda, tasa_usd)
+        billetera.saldo_actual = accounting.q2(Decimal(str(billetera.saldo_actual)) - monto_total)
 
         imp_cap = -usd_eq if datos.afecta_a == "capital" else accounting.ZERO
         imp_gan = -usd_eq if datos.afecta_a == "ganancia" else accounting.ZERO
+
+        sufijo_com = (
+            f" [{monto_base:.2f} + {comision:.2f} com. = {monto_total:.2f} {billetera.moneda}]"
+            if comision > accounting.ZERO
+            else ""
+        )
+        concepto = f"Compra lote +{total_unidades} {resumen_prod} ({resumen_sab}){sufijo_com}"[:255]
 
         db.add(
             models.TransaccionLibroDiario(
                 tipo_movimiento="compra_inventario",
                 id_cuenta_origen=billetera.id,
                 moneda_operacion=billetera.moneda,
-                monto_moneda_cuenta=monto,
+                monto_moneda_cuenta=monto_total,
                 tasa_bcv_aplicada=tasa_usd,
                 monto_usd_equivalente=usd_eq,
                 impacto_capital=imp_cap,
                 impacto_ganancia=imp_gan,
-                concepto=f"Reposición +{datos.cantidad} {sabor.producto.nombre} ({sabor.nombre_sabor})",
+                concepto=concepto,
                 referencia_pago=datos.referencia_pago,
                 notas=datos.notas,
             )
         )
 
     db.commit()
-    db.refresh(sabor)
     return {
-        "message": f"Stock actualizado: {sabor.producto.nombre} ({sabor.nombre_sabor}) ahora tiene {sabor.stock_actual} uds.",
-        "stock_actual": sabor.stock_actual,
+        "message": f"Surtido aplicado: +{total_unidades} uds en {resumen_prod} ({resumen_sab}).",
+        "total_unidades_agregadas": total_unidades,
+        "stock_actual": sabores_actualizados[0]["stock_actual"] if len(sabores_actualizados) == 1 else None,
+        "sabores_actualizados": sabores_actualizados,
     }
+
+
+@app.post(
+    "/api/admin/inventario/consumo-propio",
+    response_model=schemas.ConsumoPropioResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def registrar_consumo_propio_endpoint(
+    datos: schemas.ConsumoPropioRequest,
+    db: Session = Depends(get_db),
+    _admin: str = Depends(auth.get_current_admin),
+):
+    return accounting.registrar_consumo_propio(db, datos)
 
 
 # =============================================================================

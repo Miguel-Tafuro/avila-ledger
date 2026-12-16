@@ -133,24 +133,54 @@ class ProductoResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
-class ReponerStockRequest(BaseModel):
+class CarritoItemInput(BaseModel):
     id_sabor_variante: int
     cantidad: int = Field(..., gt=0)
+
+
+class ReponerStockRequest(BaseModel):
+    id_sabor_variante: Optional[int] = None
+    cantidad: Optional[int] = Field(default=None, gt=0)
+    items: Optional[List[CarritoItemInput]] = None
     origen: str = Field(..., pattern="^(carga_directa|compra_tesoreria)$")
     id_cuenta_origen: Optional[int] = None
     monto_pagado_nativo: Optional[Decimal] = Field(default=None, gt=0)
+    monto_comision_nativo: Optional[Decimal] = Field(default=None, ge=0)
     afecta_a: str = Field(default="capital", pattern="^(capital|ganancia)$")
     referencia_pago: Optional[str] = None
     notas: Optional[str] = None
+
+    @model_validator(mode="after")
+    def validate_items_lote(self):
+        if self.items and len(self.items) > 0:
+            return self
+        if self.id_sabor_variante is not None and self.cantidad is not None:
+            return self
+        raise ValueError("Debes indicar al menos un sabor y cantidad para reponer.")
+
+    def get_normalized_items(self) -> List[CarritoItemInput]:
+        if self.items and len(self.items) > 0:
+            return self.items
+        return [CarritoItemInput(id_sabor_variante=self.id_sabor_variante, cantidad=self.cantidad)]
+
+
+class ConsumoPropioRequest(BaseModel):
+    items: List[CarritoItemInput] = Field(..., min_length=1)
+    motivo: Optional[str] = Field(default=None, max_length=140)
+
+
+class ConsumoPropioResponse(BaseModel):
+    message: str
+    id_transaccion: int
+    costo_total_usd: float
+    impacto_capital_usd: float
+    impacto_ganancia_usd: float
+    resumen_items: str
 
 
 # =============================================================================
 # 4. POS SALES & NEIGHBOR TABS ("FIADOS")
 # =============================================================================
-
-class CarritoItemInput(BaseModel):
-    id_sabor_variante: int
-    cantidad: int = Field(..., gt=0)
 
 
 class VentaContadoCreate(BaseModel):
@@ -201,6 +231,7 @@ class FiadoAgregarRequest(BaseModel):
     id_vecino: Optional[int] = None
     es_cliente_eventual: bool = False
     cliente_eventual_nombre: Optional[str] = Field(default=None, max_length=120)
+    delivery_usd: Optional[Decimal] = Field(default=None, ge=0)
     items: List[CarritoItemInput] = Field(..., min_length=1)
 
     @model_validator(mode="after")
@@ -212,7 +243,7 @@ class FiadoAgregarRequest(BaseModel):
 
 class DetalleCuentaVecinoResponse(BaseModel):
     id: int
-    id_sabor_variante: int
+    id_sabor_variante: Optional[int] = None
     descripcion_item: str
     cantidad: int
     costo_unitario_usd: float
@@ -321,6 +352,7 @@ class MovimientoTesoreriaCreate(BaseModel):
     id_cuenta_origen: Optional[int] = None
     id_cuenta_destino: Optional[int] = None
     monto: Decimal = Field(..., gt=0)
+    monto_comision: Optional[Decimal] = Field(default=None, ge=0)
     monto_destino: Optional[Decimal] = Field(default=None, gt=0)
     afecta_a: str = Field(default="capital", pattern="^(capital|ganancia)$")
     concepto: str = Field(..., min_length=2, max_length=255)

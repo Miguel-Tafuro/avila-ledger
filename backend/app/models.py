@@ -154,7 +154,7 @@ class DetalleCuentaVecino(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     id_cuenta_vecino = Column(Integer, ForeignKey("cuenta_vecino.id", ondelete="CASCADE"), nullable=False, index=True)
-    id_sabor_variante = Column(Integer, ForeignKey("sabor_variante.id", ondelete="RESTRICT"), nullable=False)
+    id_sabor_variante = Column(Integer, ForeignKey("sabor_variante.id", ondelete="RESTRICT"), nullable=True)
     descripcion_item = Column(String(200), nullable=False)
     cantidad = Column(Integer, nullable=False)
     costo_unitario_usd = Column(Numeric(14, 2), nullable=False)
