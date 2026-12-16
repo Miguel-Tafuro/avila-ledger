@@ -474,3 +474,195 @@ def test_pago_mixto_multiples_billeteras_capital_first(client):
     )
     assert rep.status_code == 200
     assert rep.json()["stock_actual"] == torta_sabor["stock_actual"] + 1  # -1 vendido + 2 comprados
+
+
+def test_consumo_propio_regalo_descuenta_stock_y_cubre_capital_desde_ganancia(client):
+    client.put("/api/admin/tasas/manual", json={"tasa_usd_bcv": 100, "tasa_eur_bcv": 108})
+    bal_ini = client.get("/api/admin/tesoreria/balance").json()
+    usd_id = next(c["id"] for c in bal_ini["cuentas"] if c["tipo"] == "efectivo_usd")
+
+    # Capital inicial $5.00 + ganancia $2.00 (2 bolsas de hielo costo $0.00) -> liquidez $7.00
+    client.post(
+        "/api/admin/tesoreria/movimientos",
+        json={
+            "tipo_movimiento": "inyeccion_capital",
+            "id_cuenta_destino": usd_id,
+            "monto": 5.00,
+            "concepto": "Capital base",
+        },
+    )
+    productos = client.get("/api/admin/inventario/productos").json()
+    hielo_sabor = next(p for p in productos if p["categoria"] == "hielo")["sabores"][0]
+    paletas = next(p for p in productos if "Paletas" in p["nombre"])
+    fresa = paletas["sabores"][0]
+    stock_fresa_ini = fresa["stock_actual"]
+
+    client.post(
+        "/api/admin/ventas/contado",
+        json={
+            "items": [{"id_sabor_variante": hielo_sabor["id"], "cantidad": 2}],
+            "id_cuenta_destino": usd_id,
+            "monto_recibido_nativo": 2.00,
+        },
+    )
+
+    # Regalar / consumir 1 paleta (costo $0.90): stock baja -1, Capital sube +$0.90, Ganancia baja -$0.90, billetera intacta
+    reg = client.post(
+        "/api/admin/inventario/consumo-propio",
+        json={"items": [{"id_sabor_variante": fresa["id"], "cantidad": 1}], "motivo": "Para familiar"},
+    )
+    assert reg.status_code == 201
+    body = reg.json()
+    assert body["costo_total_usd"] == 0.90
+    assert body["impacto_capital_usd"] == 0.90
+    assert body["impacto_ganancia_usd"] == -0.90
+
+    prods_after = client.get("/api/admin/inventario/productos").json()
+    fresa_after = next(p for p in prods_after if p["id"] == paletas["id"])["sabores"][0]
+    assert fresa_after["stock_actual"] == stock_fresa_ini - 1
+
+    bal_after = client.get("/api/admin/tesoreria/balance").json()
+    usd_wallet = next(c for c in bal_after["cuentas"] if c["tipo"] == "efectivo_usd")
+    assert usd_wallet["saldo_actual"] == 7.00
+    assert bal_after["capital_liquido_usd"] == 5.90
+    assert bal_after["ganancia_liquida_usd"] == 1.10
+    assert client.get("/api/admin/fiados?estado=abierta").json() == []
+
+
+def test_reponer_lote_multi_sabor_en_un_solo_pago_con_comision(client):
+    client.put("/api/admin/tasas/manual", json={"tasa_usd_bcv": 100, "tasa_eur_bcv": 108})
+    bal_ini = client.get("/api/admin/tesoreria/balance").json()
+    banco_id = next(c["id"] for c in bal_ini["cuentas"] if c["tipo"] == "banco_ves")
+
+    client.post(
+        "/api/admin/tesoreria/movimientos",
+        json={
+            "tipo_movimiento": "inyeccion_capital",
+            "id_cuenta_destino": banco_id,
+            "monto": 5000.00,
+            "concepto": "Fondo banco",
+        },
+    )
+
+    productos = client.get("/api/admin/inventario/productos").json()
+    paletas = next(p for p in productos if "Paletas" in p["nombre"])
+    s0, s1, s2 = paletas["sabores"][0], paletas["sabores"][1], paletas["sabores"][2]
+
+    # Comprar 20 paletas repartidas en 3 sabores en 1 solo pago (1800 Bs + 5.40 Bs comisión = 1805.40 Bs)
+    rep = client.post(
+        "/api/admin/inventario/reponer",
+        json={
+            "items": [
+                {"id_sabor_variante": s0["id"], "cantidad": 5},
+                {"id_sabor_variante": s1["id"], "cantidad": 10},
+                {"id_sabor_variante": s2["id"], "cantidad": 5},
+            ],
+            "origen": "compra_tesoreria",
+            "id_cuenta_origen": banco_id,
+            "monto_pagado_nativo": 1800.00,
+            "monto_comision_nativo": 5.40,
+            "afecta_a": "capital",
+            "referencia_pago": "PM-LOTE-20",
+        },
+    )
+    assert rep.status_code == 200
+    assert rep.json()["total_unidades_agregadas"] == 20
+
+    prods_after = client.get("/api/admin/inventario/productos").json()
+    pal_after = next(p for p in prods_after if p["id"] == paletas["id"])
+    stock_map = {s["id"]: s["stock_actual"] for s in pal_after["sabores"]}
+    assert stock_map[s0["id"]] == s0["stock_actual"] + 5
+    assert stock_map[s1["id"]] == s1["stock_actual"] + 10
+    assert stock_map[s2["id"]] == s2["stock_actual"] + 5
+
+    bal_after = client.get("/api/admin/tesoreria/balance").json()
+    banco = next(c for c in bal_after["cuentas"] if c["tipo"] == "banco_ves")
+    assert banco["saldo_actual"] == 3194.60
+
+    movs = client.get("/api/admin/tesoreria/movimientos").json()
+    compra_mov = next(m for m in movs if m["tipo_movimiento"] == "compra_inventario")
+    assert compra_mov["monto_moneda_cuenta"] == 1805.40
+    assert "1800.00 + 5.40 com." in compra_mov["concepto"]
+
+
+def test_retiro_capital_en_dos_partes_con_comision_pago_movil(client):
+    client.put("/api/admin/tasas/manual", json={"tasa_usd_bcv": 100, "tasa_eur_bcv": 108})
+    bal_ini = client.get("/api/admin/tesoreria/balance").json()
+    banco_id = next(c["id"] for c in bal_ini["cuentas"] if c["tipo"] == "banco_ves")
+
+    client.post(
+        "/api/admin/tesoreria/movimientos",
+        json={
+            "tipo_movimiento": "inyeccion_capital",
+            "id_cuenta_destino": banco_id,
+            "monto": 2000.00,
+            "concepto": "Capital inicial",
+        },
+    )
+
+    ret = client.post(
+        "/api/admin/tesoreria/movimientos",
+        json={
+            "tipo_movimiento": "retiro_capital",
+            "id_cuenta_origen": banco_id,
+            "monto": 1000.00,
+            "monto_comision": 3.00,
+            "concepto": "Pago mayorista",
+            "referencia_pago": "PM-9910",
+        },
+    )
+    assert ret.status_code == 201
+    assert ret.json()["monto_total_moneda_cuenta"] == 1003.00
+
+    bal_after = client.get("/api/admin/tesoreria/balance").json()
+    banco = next(c for c in bal_after["cuentas"] if c["tipo"] == "banco_ves")
+    assert banco["saldo_actual"] == 997.00
+
+    movs = client.get("/api/admin/tesoreria/movimientos").json()
+    ret_mov = next(m for m in movs if m["tipo_movimiento"] == "retiro_capital")
+    assert ret_mov["monto_moneda_cuenta"] == 1003.00
+    assert ret_mov["impacto_capital"] == -10.03
+    assert "1000.00 + 3.00 com." in ret_mov["concepto"]
+
+
+def test_factura_con_delivery_personalizado_y_ganancia_100_porciento(client):
+    client.put("/api/admin/tasas/manual", json={"tasa_usd_bcv": 100, "tasa_eur_bcv": 108})
+    bal_ini = client.get("/api/admin/tesoreria/balance").json()
+    usd_id = next(c["id"] for c in bal_ini["cuentas"] if c["tipo"] == "efectivo_usd")
+
+    productos = client.get("/api/admin/inventario/productos").json()
+    paletas = next(p for p in productos if "Paletas" in p["nombre"])
+    fresa = paletas["sabores"][0]
+
+    # 1 Paleta ($1.60, costo $0.90) + Delivery personalizado $1.50 = $3.10 total
+    fac = client.post(
+        "/api/admin/fiados/agregar",
+        json={
+            "es_cliente_eventual": True,
+            "cliente_eventual_nombre": "Cliente Edificio B",
+            "delivery_usd": 1.50,
+            "items": [{"id_sabor_variante": fresa["id"], "cantidad": 1}],
+        },
+    )
+    assert fac.status_code == 201
+    cuenta = fac.json()
+    assert cuenta["saldo_pendiente_usd"] == 3.10
+    assert cuenta["costo_total_usd"] == 0.90
+    assert len(cuenta["detalles"]) == 2
+    det_del = next(d for d in cuenta["detalles"] if d["id_sabor_variante"] is None)
+    assert det_del["descripcion_item"] == "🛵 Delivery"
+    assert det_del["subtotal_usd"] == 1.50
+
+    recibo = client.get(f"/api/admin/fiados/{cuenta['id']}/factura").json()
+    assert "🛵 Delivery — 1,5$" in recibo["mensaje"]
+    assert recibo["total_usd"] == 3.10
+    assert recibo["total_ves"] == 310.00
+
+    # Al cobrar $3.10: Capital $0.90, Ganancia $2.20 ($0.70 margen paleta + $1.50 delivery)
+    pago = client.post(
+        f"/api/admin/fiados/{cuenta['id']}/pagar",
+        json={"pagos": [{"id_cuenta_destino": usd_id, "monto_recibido_nativo": 3.10}], "es_abono_parcial": False},
+    )
+    assert pago.status_code == 200
+    assert pago.json()["impacto_capital_usd"] == 0.90
+    assert pago.json()["impacto_ganancia_usd"] == 2.20
