@@ -19,8 +19,10 @@ export default function ModalMovimientoTesoreria({
   onConfirm,
   loading
 }) {
+  const [dosPartes, setDosPartes] = useState(false);
   const [form, setForm] = useState({
     monto: "",
+    monto_comision: "",
     monto_destino: "",
     id_cuenta_origen: "",
     id_cuenta_destino: "",
@@ -31,8 +33,10 @@ export default function ModalMovimientoTesoreria({
 
   useEffect(() => {
     if (isOpen) {
+      setDosPartes(false);
       setForm({
         monto: "",
+        monto_comision: "",
         monto_destino: "",
         id_cuenta_origen: "",
         id_cuenta_destino: "",
@@ -66,6 +70,11 @@ export default function ModalMovimientoTesoreria({
       ? cuentaDestinoObj.moneda
       : "Moneda de la billetera";
 
+  const permiteDosPartes = ["retiro_capital", "gasto_operativo", "retiro_ganancia"].includes(tipoMovimiento);
+  const montoBaseNum = parseFloat(form.monto) || 0;
+  const montoComNum = dosPartes && permiteDosPartes ? parseFloat(form.monto_comision) || 0 : 0;
+  const montoTotalSumado = montoBaseNum + montoComNum;
+
   const handleSubmit = (e) => {
     e.preventDefault();
     onConfirm({
@@ -73,6 +82,7 @@ export default function ModalMovimientoTesoreria({
       id_cuenta_origen: form.id_cuenta_origen ? Number(form.id_cuenta_origen) : null,
       id_cuenta_destino: form.id_cuenta_destino ? Number(form.id_cuenta_destino) : null,
       monto: parseFloat(form.monto),
+      monto_comision: montoComNum > 0 ? montoComNum : null,
       monto_destino: form.monto_destino ? parseFloat(form.monto_destino) : null,
       afecta_a: form.afecta_a,
       concepto: form.concepto.trim(),
@@ -135,30 +145,95 @@ export default function ModalMovimientoTesoreria({
             </div>
           )}
 
-          <div>
-            <label className="block text-slate-400 mb-1">Monto ({etiquetaMoneda}) *</label>
-            <input
-              type="number"
-              step="0.01"
-              min="0.01"
-              inputMode="decimal"
-              placeholder="0.00"
-              value={form.monto}
-              onChange={(e) => setForm({ ...form, monto: e.target.value })}
-              className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono text-sm min-h-[44px]"
-              required
-            />
-            {cuentaOrigenObj?.moneda === "VES" && form.monto && (
-              <p className="text-[11px] text-slate-400 mt-1">
-                Equivalente aprox. a BCV: ${(parseFloat(form.monto) / tasaUsdBcv).toFixed(2)}
-              </p>
-            )}
-            {cuentaDestinoObj?.moneda === "VES" && !cuentaOrigenObj && form.monto && (
-              <p className="text-[11px] text-slate-400 mt-1">
-                Equivalente aprox. a BCV: ${(parseFloat(form.monto) / tasaUsdBcv).toFixed(2)}
-              </p>
+          {permiteDosPartes && (
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setDosPartes(false);
+                  setForm((prev) => ({ ...prev, monto_comision: "" }));
+                }}
+                className={`py-2 px-2.5 rounded-xl border text-[11px] font-semibold min-h-[42px] ${
+                  !dosPartes
+                    ? "bg-indigo-600/25 border-indigo-500 text-indigo-200"
+                    : "bg-slate-800 border-slate-700 text-slate-400"
+                }`}
+              >
+                1 pago (Débito / Efec.)
+              </button>
+              <button
+                type="button"
+                onClick={() => setDosPartes(true)}
+                className={`py-2 px-2.5 rounded-xl border text-[11px] font-semibold min-h-[42px] ${
+                  dosPartes
+                    ? "bg-emerald-600/25 border-emerald-500 text-emerald-200"
+                    : "bg-slate-800 border-slate-700 text-slate-400"
+                }`}
+              >
+                2 partes (Pago Móvil + Com.)
+              </button>
+            </div>
+          )}
+
+          <div className={dosPartes && permiteDosPartes ? "grid grid-cols-2 gap-2" : ""}>
+            <div>
+              <label className="block text-slate-400 mb-1">
+                {dosPartes && permiteDosPartes
+                  ? `Monto pago (${etiquetaMoneda}) *`
+                  : `Monto (${etiquetaMoneda}) *`}
+              </label>
+              <input
+                type="number"
+                step="0.01"
+                min="0.01"
+                inputMode="decimal"
+                placeholder="0.00"
+                value={form.monto}
+                onChange={(e) => setForm({ ...form, monto: e.target.value })}
+                className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono text-sm min-h-[44px]"
+                required
+              />
+            </div>
+
+            {dosPartes && permiteDosPartes && (
+              <div>
+                <label className="block text-slate-400 mb-1">Comisión ({etiquetaMoneda})</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  inputMode="decimal"
+                  placeholder="0.00"
+                  value={form.monto_comision}
+                  onChange={(e) => setForm({ ...form, monto_comision: e.target.value })}
+                  className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono text-sm min-h-[44px]"
+                />
+              </div>
             )}
           </div>
+
+          {montoTotalSumado > 0 && (
+            <div className="bg-slate-950/80 border border-slate-800 rounded-xl px-3 py-2 text-[11px] text-slate-300 space-y-0.5">
+              {dosPartes && permiteDosPartes && montoComNum > 0 && (
+                <p>
+                  Total sumado:{" "}
+                  <strong className="font-mono text-white">
+                    {montoBaseNum.toFixed(2)} + {montoComNum.toFixed(2)} = {montoTotalSumado.toFixed(2)}{" "}
+                    {etiquetaMoneda}
+                  </strong>
+                </p>
+              )}
+              {(cuentaOrigenObj?.moneda === "VES" ||
+                (cuentaDestinoObj?.moneda === "VES" && !cuentaOrigenObj)) && (
+                <p className="text-slate-400">
+                  Equivalente aprox. a BCV:{" "}
+                  <strong className="font-mono text-emerald-300">
+                    ${(montoTotalSumado / tasaUsdBcv).toFixed(2)}
+                  </strong>
+                </p>
+              )}
+            </div>
+          )}
 
           {tipoMovimiento === "transferencia_cuentas" && (
             <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3 space-y-2">

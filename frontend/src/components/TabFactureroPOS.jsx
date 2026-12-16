@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { Minus, Plus, Receipt, ShoppingBag, Trash2, User, UserPlus, Zap } from "lucide-react";
+import { Bike, Gift, Minus, Plus, Receipt, ShoppingBag, Trash2, User, UserPlus, Zap } from "lucide-react";
 import ModalReciboWhatsApp from "./ModalReciboWhatsApp";
 import ModalCobrarCuenta from "./ModalCobrarCuenta";
 import { apiRequest, formatBs, formatUsd } from "../api";
@@ -10,9 +10,11 @@ export default function TabFactureroPOS({
   vecinos,
   pagosMoviles,
   tasaUsdBcv,
+  gananciaLiquidaUsd,
   preselectedVecinoId,
   onClearPreselectedVecino,
   onGenerarFactura,
+  onRegistrarConsumoPropio,
   onCrearVecino,
   onPagarFiado,
   loading
@@ -20,12 +22,17 @@ export default function TabFactureroPOS({
   const [catFiltro, setCatFiltro] = useState("todas");
   const [carrito, setCarrito] = useState([]);
 
-  // Flujo unificado: vecino guardado o cliente eventual / venta rápida
-  const [tipoCliente, setTipoCliente] = useState("eventual"); // 'eventual' | 'vecino'
+  // Flujo unificado: cliente eventual, vecino guardado o regalo / consumo propio
+  const [tipoCliente, setTipoCliente] = useState("eventual"); // 'eventual' | 'vecino' | 'regalo'
   const [clienteEventualNombre, setClienteEventualNombre] = useState("");
+  const [motivoRegalo, setMotivoRegalo] = useState("");
   const [idVecino, setIdVecino] = useState("");
   const [nuevoVecinoOpen, setNuevoVecinoOpen] = useState(false);
   const [nuevoVecino, setNuevoVecino] = useState({ nombre: "", telefono: "", casa_apto: "" });
+
+  // Delivery opcional con monto personalizado en USD
+  const [incluirDelivery, setIncluirDelivery] = useState(false);
+  const [precioDelivery, setPrecioDelivery] = useState("1.00");
 
   const defaultPm = pagosMoviles.find((p) => p.es_predeterminado) || pagosMoviles[0];
   const [idPagoMovil, setIdPagoMovil] = useState(defaultPm ? String(defaultPm.id) : "");
@@ -92,8 +99,12 @@ export default function TabFactureroPOS({
     );
   };
 
-  const subtotalUsd = carrito.reduce((acc, it) => acc + it.precio_usd * it.cantidad, 0);
-  const totalBsEsperado = subtotalUsd * Number(tasaUsdBcv || 1);
+  const subtotalProductosUsd = carrito.reduce((acc, it) => acc + it.precio_usd * it.cantidad, 0);
+  const costoTotalUsd = carrito.reduce((acc, it) => acc + it.costo_usd * it.cantidad, 0);
+  const deliveryNum =
+    tipoCliente !== "regalo" && incluirDelivery ? Math.max(0, parseFloat(precioDelivery) || 0) : 0;
+  const totalFacturaUsd = subtotalProductosUsd + deliveryNum;
+  const totalBsEsperado = totalFacturaUsd * Number(tasaUsdBcv || 1);
 
   const cargarReciboParaCuenta = async (cuenta, pmId) => {
     const query = pmId ? `?id_pago_movil=${pmId}` : "";
@@ -105,32 +116,49 @@ export default function TabFactureroPOS({
     });
   };
 
-  const handleGenerarFactura = async (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
     if (carrito.length === 0) return;
-    if (tipoCliente === "vecino" && !idVecino) return;
 
     const itemsPayload = carrito.map((c) => ({
       id_sabor_variante: c.id_sabor,
       cantidad: c.cantidad
     }));
 
+    if (tipoCliente === "regalo") {
+      const resp = await onRegistrarConsumoPropio({
+        items: itemsPayload,
+        motivo: motivoRegalo.trim() || null
+      });
+      if (resp) {
+        setCarrito([]);
+        setMotivoRegalo("");
+      }
+      return;
+    }
+
+    if (tipoCliente === "vecino" && !idVecino) return;
+
     const payload =
       tipoCliente === "eventual"
         ? {
             es_cliente_eventual: true,
             cliente_eventual_nombre: clienteEventualNombre.trim() || null,
+            delivery_usd: deliveryNum > 0 ? deliveryNum : null,
             items: itemsPayload
           }
         : {
             id_vecino: Number(idVecino),
             es_cliente_eventual: false,
+            delivery_usd: deliveryNum > 0 ? deliveryNum : null,
             items: itemsPayload
           };
 
     const cuentaCreada = await onGenerarFactura(payload);
     if (cuentaCreada) {
       setCarrito([]);
+      setIncluirDelivery(false);
+      setPrecioDelivery("1.00");
       if (tipoCliente === "eventual") {
         setClienteEventualNombre("");
       }
@@ -148,6 +176,8 @@ export default function TabFactureroPOS({
       setNuevoVecinoOpen(false);
     }
   };
+
+  const esRegalo = tipoCliente === "regalo";
 
   return (
     <div className="space-y-4 min-w-0">
@@ -234,7 +264,7 @@ export default function TabFactureroPOS({
 
           {carrito.length === 0 ? (
             <p className="text-xs text-slate-400 py-6 text-center border border-dashed border-slate-800 rounded-xl">
-              Toca un sabor o producto para armar la factura.
+              Toca un sabor o producto para armar la factura o registrar un regalo.
             </p>
           ) : (
             <div className="space-y-2">
@@ -245,8 +275,10 @@ export default function TabFactureroPOS({
                 >
                   <div className="min-w-0">
                     <p className="font-semibold text-white truncate">{item.nombre}</p>
-                    <p className="text-[11px] text-emerald-400 font-mono">
-                      {formatUsd(item.precio_usd * item.cantidad)}
+                    <p className="text-[11px] font-mono text-emerald-400">
+                      {esRegalo
+                        ? `Costo: ${formatUsd(item.costo_usd * item.cantidad)}`
+                        : formatUsd(item.precio_usd * item.cantidad)}
                     </p>
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
@@ -271,21 +303,51 @@ export default function TabFactureroPOS({
             </div>
           )}
 
-          <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 space-y-1 text-xs">
-            <div className="flex justify-between">
-              <span className="text-slate-400">Total USD:</span>
-              <span className="font-mono font-bold text-white text-sm">{formatUsd(subtotalUsd)}</span>
+          {/* Resumen de totales */}
+          {esRegalo ? (
+            <div className="bg-pink-950/25 border border-pink-500/30 rounded-xl p-3 space-y-1 text-xs">
+              <div className="flex justify-between">
+                <span className="text-pink-200">Costo del regalo (Ganancia → Capital):</span>
+                <span className="font-mono font-bold text-white text-sm">{formatUsd(costoTotalUsd)}</span>
+              </div>
+              <p className="text-[11px] text-slate-300">
+                Tu Capital queda intacto (<strong className="text-blue-300">+{formatUsd(costoTotalUsd)}</strong>) y el costo se descuenta de tu Ganancia (<strong className="text-pink-300">-{formatUsd(costoTotalUsd)}</strong>) sin mover billeteras.
+              </p>
+              {costoTotalUsd > Number(gananciaLiquidaUsd || 0) && costoTotalUsd > 0 && (
+                <p className="text-[11px] text-amber-300">
+                  Ganancia líquida actual: {formatUsd(gananciaLiquidaUsd)}. La diferencia se cubrirá automáticamente con tus próximas ganancias.
+                </p>
+              )}
             </div>
-            <div className="flex justify-between">
-              <span className="text-slate-400">Total Bs. (BCV {Number(tasaUsdBcv).toFixed(2)}):</span>
-              <span className="font-mono font-bold text-emerald-400 text-sm">{formatBs(totalBsEsperado)}</span>
+          ) : (
+            <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 space-y-1 text-xs">
+              {deliveryNum > 0 && (
+                <>
+                  <div className="flex justify-between text-slate-400">
+                    <span>Productos:</span>
+                    <span className="font-mono">{formatUsd(subtotalProductosUsd)}</span>
+                  </div>
+                  <div className="flex justify-between text-sky-300">
+                    <span>🛵 Delivery:</span>
+                    <span className="font-mono">{formatUsd(deliveryNum)}</span>
+                  </div>
+                </>
+              )}
+              <div className="flex justify-between">
+                <span className="text-slate-400">Total USD:</span>
+                <span className="font-mono font-bold text-white text-sm">{formatUsd(totalFacturaUsd)}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-400">Total Bs. (BCV {Number(tasaUsdBcv).toFixed(2)}):</span>
+                <span className="font-mono font-bold text-emerald-400 text-sm">{formatBs(totalBsEsperado)}</span>
+              </div>
             </div>
-          </div>
+          )}
 
-          <form onSubmit={handleGenerarFactura} className="space-y-3 text-xs">
+          <form onSubmit={handleSubmit} className="space-y-3 text-xs">
             <div className="space-y-2">
               <div className="flex items-center justify-between">
-                <label className="text-slate-300 font-semibold">¿A quién se factura?</label>
+                <label className="text-slate-300 font-semibold">¿A quién se factura / registra?</label>
                 <button
                   type="button"
                   onClick={() => setNuevoVecinoOpen(!nuevoVecinoOpen)}
@@ -295,34 +357,46 @@ export default function TabFactureroPOS({
                 </button>
               </div>
 
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-3 gap-1.5">
                 <button
                   type="button"
                   onClick={() => setTipoCliente("eventual")}
-                  className={`py-2.5 px-2 rounded-xl text-xs font-bold border flex items-center justify-center gap-1.5 min-h-[44px] ${
+                  className={`py-2.5 px-1.5 rounded-xl text-[11px] font-bold border flex items-center justify-center gap-1 min-h-[44px] ${
                     tipoCliente === "eventual"
                       ? "bg-sky-600/20 border-sky-500 text-sky-200"
                       : "bg-slate-800 border-slate-700 text-slate-400"
                   }`}
                 >
                   <Zap className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate">Cliente eventual</span>
+                  <span className="truncate">Eventual</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => setTipoCliente("vecino")}
-                  className={`py-2.5 px-2 rounded-xl text-xs font-bold border flex items-center justify-center gap-1.5 min-h-[44px] ${
+                  className={`py-2.5 px-1.5 rounded-xl text-[11px] font-bold border flex items-center justify-center gap-1 min-h-[44px] ${
                     tipoCliente === "vecino"
                       ? "bg-indigo-600/20 border-indigo-500 text-indigo-200"
                       : "bg-slate-800 border-slate-700 text-slate-400"
                   }`}
                 >
                   <User className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate">Vecino guardado</span>
+                  <span className="truncate">Vecino</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTipoCliente("regalo")}
+                  className={`py-2.5 px-1.5 rounded-xl text-[11px] font-bold border flex items-center justify-center gap-1 min-h-[44px] ${
+                    tipoCliente === "regalo"
+                      ? "bg-pink-600/20 border-pink-500 text-pink-200"
+                      : "bg-slate-800 border-slate-700 text-slate-400"
+                  }`}
+                >
+                  <Gift className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">Regalo</span>
                 </button>
               </div>
 
-              {tipoCliente === "eventual" ? (
+              {tipoCliente === "eventual" && (
                 <div className="space-y-1.5">
                   <input
                     type="text"
@@ -335,7 +409,9 @@ export default function TabFactureroPOS({
                     Descuenta stock al instante y crea una cuenta pendiente lista para cobrar ahora o en minutos.
                   </p>
                 </div>
-              ) : (
+              )}
+
+              {tipoCliente === "vecino" && (
                 <div className="space-y-1.5">
                   <select
                     value={idVecino}
@@ -355,9 +431,76 @@ export default function TabFactureroPOS({
                   </p>
                 </div>
               )}
+
+              {tipoCliente === "regalo" && (
+                <div className="space-y-1.5">
+                  <input
+                    type="text"
+                    placeholder="Motivo / destinatario (opc., ej: Consumo propio, Mamá)"
+                    value={motivoRegalo}
+                    onChange={(e) => setMotivoRegalo(e.target.value)}
+                    className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-white min-h-[44px]"
+                  />
+                  <p className="text-[11px] text-pink-200/80">
+                    Descuenta stock sin generar deuda y repone el capital desde tu ganancia automáticamente.
+                  </p>
+                </div>
+              )}
             </div>
 
-            {pagosMoviles.length > 0 && (
+            {/* Opción de Delivery personalizado (solo en facturas, no en regalos) */}
+            {!esRegalo && (
+              <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3 space-y-2.5">
+                <label className="flex items-center justify-between gap-2 cursor-pointer">
+                  <span className="flex items-center gap-2 font-semibold text-slate-200">
+                    <Bike className="w-4 h-4 text-sky-400 shrink-0" />
+                    <span>Agregar Delivery</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={incluirDelivery}
+                    onChange={(e) => setIncluirDelivery(e.target.checked)}
+                    className="w-4 h-4 accent-sky-500"
+                  />
+                </label>
+
+                {incluirDelivery && (
+                  <div className="space-y-2 pt-1 border-t border-slate-800">
+                    <div className="flex items-center gap-2">
+                      <label className="text-slate-400 shrink-0">Precio Delivery ($):</label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0.01"
+                        inputMode="decimal"
+                        required
+                        value={precioDelivery}
+                        onChange={(e) => setPrecioDelivery(e.target.value)}
+                        className="flex-1 bg-slate-800 border border-slate-700 rounded-xl px-3 py-1.5 text-white font-mono text-sm min-h-[40px]"
+                      />
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {["0.50", "1.00", "1.50", "2.00"].map((val) => (
+                        <button
+                          key={val}
+                          type="button"
+                          onClick={() => setPrecioDelivery(val)}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-mono font-bold border min-h-[32px] ${
+                            precioDelivery === val
+                              ? "bg-sky-600/25 border-sky-500 text-sky-200"
+                              : "bg-slate-800 border-slate-700 text-slate-300"
+                          }`}
+                        >
+                          ${val}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {!esRegalo && pagosMoviles.length > 0 && (
               <div>
                 <label className="block text-slate-400 mb-1">Pago Móvil para el recibo</label>
                 <select
@@ -376,11 +519,20 @@ export default function TabFactureroPOS({
 
             <button
               type="submit"
-              disabled={loading || carrito.length === 0 || (tipoCliente === "vecino" && !idVecino)}
-              className="w-full bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold py-3 px-4 rounded-xl flex items-center justify-center gap-2 min-h-[44px]"
+              disabled={
+                loading ||
+                carrito.length === 0 ||
+                (tipoCliente === "vecino" && !idVecino) ||
+                (!esRegalo && incluirDelivery && deliveryNum <= 0)
+              }
+              className={`w-full disabled:opacity-50 text-white font-bold py-3 px-4 rounded-xl flex items-center justify-center gap-2 min-h-[44px] ${
+                esRegalo
+                  ? "bg-pink-600 hover:bg-pink-500"
+                  : "bg-emerald-600 hover:bg-emerald-500"
+              }`}
             >
-              <Receipt className="w-4 h-4" />
-              <span>Generar Factura</span>
+              {esRegalo ? <Gift className="w-4 h-4" /> : <Receipt className="w-4 h-4" />}
+              <span>{esRegalo ? "Registrar Regalo / Consumo" : "Generar Factura"}</span>
             </button>
           </form>
 

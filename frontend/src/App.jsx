@@ -241,6 +241,7 @@ export default function App() {
             vecinos={vecinos}
             pagosMoviles={pagosMoviles}
             tasaUsdBcv={tasa?.tasa_usd_bcv || 1}
+            gananciaLiquidaUsd={balance?.ganancia_liquida_usd || 0}
             loading={loading}
             preselectedVecinoId={preselectedVecinoId}
             onClearPreselectedVecino={() => setPreselectedVecinoId(null)}
@@ -252,6 +253,16 @@ export default function App() {
                     body: JSON.stringify(payload)
                   }),
                 "Factura generada y stock descontado."
+              )
+            }
+            onRegistrarConsumoPropio={(payload) =>
+              runAction(
+                () =>
+                  apiRequest("/api/admin/inventario/consumo-propio", {
+                    method: "POST",
+                    body: JSON.stringify(payload)
+                  }),
+                "Regalo / consumo registrado (Ganancia → Capital)."
               )
             }
             onCrearVecino={(payload) =>
@@ -305,6 +316,7 @@ export default function App() {
           <TabInventarioWhatsApp
             productos={productos}
             cuentas={balance?.cuentas || []}
+            tasaUsdBcv={tasa?.tasa_usd_bcv || 1}
             publicidad={publicidad}
             configWs={configWs}
             pagosMoviles={pagosMoviles}

@@ -92,7 +92,9 @@ export default function TabFiadosVecinos({
                         <span className="text-slate-500 font-mono mr-1">
                           [{new Date(d.fecha_consumo).toLocaleDateString("es-VE", { day: "2-digit", month: "2-digit" })}]
                         </span>
-                        {d.cantidad}x {d.descripcion_item}
+                        {d.id_sabor_variante == null
+                          ? d.descripcion_item
+                          : `${d.cantidad}x ${d.descripcion_item}`}
                       </span>
                       <span className="font-mono shrink-0 text-white">{formatUsd(d.subtotal_usd)}</span>
                     </div>
