@@ -19,7 +19,7 @@ export default function App() {
 
   const [tasa, setTasa] = useState(null);
   const [balance, setBalance] = useState(null);
-  const [movimientos, setMovimientos] = useState([]);
+  const [ledgerRefreshKey, setLedgerRefreshKey] = useState(0);
   const [productos, setProductos] = useState([]);
   const [vecinos, setVecinos] = useState([]);
   const [fiados, setFiados] = useState([]);
@@ -34,10 +34,9 @@ export default function App() {
 
   const loadAll = useCallback(async () => {
     try {
-      const [tRes, bRes, mRes, pRes, vRes, fRes, pubRes, cfgRes, pmRes] = await Promise.all([
+      const [tRes, bRes, pRes, vRes, fRes, pubRes, cfgRes, pmRes] = await Promise.all([
         apiRequest("/api/admin/tasas/actual?auto_sync=true"),
         apiRequest("/api/admin/tesoreria/balance"),
-        apiRequest("/api/admin/tesoreria/movimientos"),
         apiRequest("/api/admin/inventario/productos"),
         apiRequest("/api/admin/vecinos"),
         apiRequest("/api/admin/fiados?estado=abierta"),
@@ -47,13 +46,13 @@ export default function App() {
       ]);
       setTasa(tRes);
       setBalance(bRes);
-      setMovimientos(mRes);
       setProductos(pRes);
       setVecinos(vRes);
       setFiados(fRes);
       setPublicidad(pubRes);
       setConfigWs(cfgRes);
       setPagosMoviles(pmRes);
+      setLedgerRefreshKey((k) => k + 1);
     } catch (err) {
       if (err.status === 401) {
         setSession(null);
@@ -219,7 +218,7 @@ export default function App() {
         {activeTab === "tesoreria" && (
           <TabTesoreria
             balance={balance}
-            movimientos={movimientos}
+            ledgerRefreshKey={ledgerRefreshKey}
             loading={loading}
             onCrearMovimiento={(payload) =>
               runAction(

@@ -1,26 +1,164 @@
-import React, { useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowRightLeft,
+  Calendar,
+  ChevronLeft,
+  ChevronRight,
   DollarSign,
   Landmark,
   MinusCircle,
   Package,
   PlusCircle,
+  Search,
   Tag,
   TrendingUp,
-  Users
+  Users,
+  X
 } from "lucide-react";
 import DonutCapitalGanancia from "./DonutCapitalGanancia";
 import ModalMovimientoTesoreria from "./ModalMovimientoTesoreria";
-import { formatBs, formatUsd } from "../api";
+import { apiRequest, formatBs, formatUsd } from "../api";
 
-export default function TabTesoreria({ balance, movimientos, onCrearMovimiento, loading }) {
+const PERIODOS_RAPIDOS = [
+  { id: "todo", label: "Todo" },
+  { id: "hoy", label: "Hoy" },
+  { id: "semana", label: "7 días" },
+  { id: "mes", label: "Este mes" },
+  { id: "ultimo_mes", label: "Últimos 30d" },
+  { id: "mes_anterior", label: "Mes anterior" },
+  { id: "trimestre", label: "Trimestral" },
+  { id: "anio", label: "Anual" }
+];
+
+const TIPO_LABELS = {
+  pago_fiado: { label: "Cobro", cls: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30" },
+  venta_contado: { label: "Venta", cls: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30" },
+  compra_inventario: { label: "Compra lote", cls: "bg-indigo-500/15 text-indigo-300 border-indigo-500/30" },
+  consumo_propio: { label: "Regalo / Propio", cls: "bg-pink-500/15 text-pink-300 border-pink-500/30" },
+  inyeccion_capital: { label: "Inyección", cls: "bg-blue-500/15 text-blue-300 border-blue-500/30" },
+  retiro_capital: { label: "Retiro cap.", cls: "bg-rose-500/15 text-rose-300 border-rose-500/30" },
+  retiro_ganancia: { label: "Retiro gan.", cls: "bg-amber-500/15 text-amber-300 border-amber-500/30" },
+  reinversion_ganancia: { label: "Reinversión", cls: "bg-sky-500/15 text-sky-300 border-sky-500/30" },
+  gasto_operativo: { label: "Gasto", cls: "bg-orange-500/15 text-orange-300 border-orange-500/30" },
+  transferencia_cuentas: { label: "Transferencia", cls: "bg-purple-500/15 text-purple-300 border-purple-500/30" }
+};
+
+export default function TabTesoreria({ balance, ledgerRefreshKey, onCrearMovimiento, loading }) {
   const [tipoModal, setTipoModal] = useState(null);
+
+  // Estado del Libro Diario paginado + lupa + calendario
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [calendarOpen, setCalendarOpen] = useState(false);
+  const [searchInput, setSearchInput] = useState("");
+  const [debouncedQ, setDebouncedQ] = useState("");
+  const [periodo, setPeriodo] = useState("todo");
+  const [fechaDesde, setFechaDesde] = useState("");
+  const [fechaHasta, setFechaHasta] = useState("");
+  const [tipoFiltro, setTipoFiltro] = useState("todos");
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(10);
+
+  const [ledgerData, setLedgerData] = useState({
+    items: [],
+    total: 0,
+    page: 1,
+    page_size: 10,
+    total_pages: 1,
+    resumen_capital_usd: 0,
+    resumen_ganancia_usd: 0
+  });
+  const [loadingLedger, setLoadingLedger] = useState(false);
+  const searchInputRef = useRef(null);
+
+  // Debounce de búsqueda
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedQ(searchInput.trim());
+      setPage(1);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [searchInput]);
+
+  useEffect(() => {
+    if (searchOpen) {
+      setTimeout(() => searchInputRef.current?.focus(), 50);
+    }
+  }, [searchOpen]);
+
+  const fetchLedger = useCallback(async () => {
+    setLoadingLedger(true);
+    try {
+      const params = new URLSearchParams({
+        page: String(page),
+        page_size: String(pageSize),
+        periodo
+      });
+      if (debouncedQ) params.set("q", debouncedQ);
+      if (fechaDesde) params.set("fecha_desde", fechaDesde);
+      if (fechaHasta) params.set("fecha_hasta", fechaHasta);
+      if (tipoFiltro && tipoFiltro !== "todos") params.set("tipo_movimiento", tipoFiltro);
+
+      const resp = await apiRequest(`/api/admin/tesoreria/movimientos/paginado?${params.toString()}`);
+      setLedgerData(resp);
+    } catch {
+      // Mantiene última vista válida si hay error de red transitorio
+    } finally {
+      setLoadingLedger(false);
+    }
+  }, [page, pageSize, periodo, debouncedQ, fechaDesde, fechaHasta, tipoFiltro]);
+
+  useEffect(() => {
+    fetchLedger();
+  }, [fetchLedger, ledgerRefreshKey]);
 
   const handleConfirm = async (payload) => {
     const ok = await onCrearMovimiento(payload);
-    if (ok) setTipoModal(null);
+    if (ok) {
+      setTipoModal(null);
+      setPage(1);
+    }
   };
+
+  const handleSelectPeriodo = (pid) => {
+    setPeriodo(pid);
+    setFechaDesde("");
+    setFechaHasta("");
+    setPage(1);
+  };
+
+  const handleChangeFechaDesde = (val) => {
+    setFechaDesde(val);
+    setPeriodo(val || fechaHasta ? "personalizado" : "todo");
+    setPage(1);
+  };
+
+  const handleChangeFechaHasta = (val) => {
+    setFechaHasta(val);
+    setPeriodo(fechaDesde || val ? "personalizado" : "todo");
+    setPage(1);
+  };
+
+  const limpiarFiltros = () => {
+    setSearchInput("");
+    setDebouncedQ("");
+    setPeriodo("todo");
+    setFechaDesde("");
+    setFechaHasta("");
+    setTipoFiltro("todos");
+    setPage(1);
+  };
+
+  const hayFiltroFecha = periodo !== "todo" || Boolean(fechaDesde) || Boolean(fechaHasta) || tipoFiltro !== "todos";
+  const hayFiltroActivo = Boolean(debouncedQ) || hayFiltroFecha;
+
+  const etiquetaPeriodoActual = () => {
+    if (fechaDesde && fechaHasta && fechaDesde !== fechaHasta) return `${fechaDesde} → ${fechaHasta}`;
+    if (fechaDesde || fechaHasta) return `Día ${fechaDesde || fechaHasta}`;
+    return PERIODOS_RAPIDOS.find((p) => p.id === periodo)?.label || "Todo";
+  };
+
+  const rangoDesdeIdx = ledgerData.total === 0 ? 0 : (ledgerData.page - 1) * ledgerData.page_size + 1;
+  const rangoHastaIdx = Math.min(ledgerData.total, ledgerData.page * ledgerData.page_size);
 
   const acciones = [
     {
@@ -159,52 +297,293 @@ export default function TabTesoreria({ balance, movimientos, onCrearMovimiento, 
         </div>
       </div>
 
-      {/* Libro Diario */}
+      {/* Libro Diario Paginado + Lupa + Calendario */}
       <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-3 min-w-0">
-        <h3 className="font-bold text-sm text-white">Libro Diario Reciente</h3>
-        {movimientos.length === 0 ? (
-          <p className="text-xs text-slate-400 py-4 text-center">
-            Aún no hay transacciones registradas.
+        {/* Cabecera con Lupa, Calendario y Cantidad por página */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <h3 className="font-bold text-sm text-white">Libro Diario</h3>
+            <span className="text-[11px] font-mono bg-slate-800 border border-slate-700 text-slate-300 px-2 py-0.5 rounded-lg">
+              {ledgerData.total}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setSearchOpen((prev) => !prev)}
+              className={`min-w-[40px] min-h-[40px] px-2.5 rounded-xl border flex items-center justify-center gap-1.5 text-xs font-semibold transition ${
+                searchOpen || debouncedQ
+                  ? "bg-indigo-600/25 border-indigo-500 text-indigo-200"
+                  : "bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-300"
+              }`}
+              title="Buscar por cliente, producto, monto o referencia"
+              aria-label="Buscar en Libro Diario"
+            >
+              <Search className="w-4 h-4" />
+              <span className="hidden sm:inline">Buscar</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setCalendarOpen((prev) => !prev)}
+              className={`min-w-[40px] min-h-[40px] px-2.5 rounded-xl border flex items-center justify-center gap-1.5 text-xs font-semibold transition ${
+                calendarOpen || hayFiltroFecha
+                  ? "bg-emerald-600/25 border-emerald-500 text-emerald-200"
+                  : "bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-300"
+              }`}
+              title="Filtrar por período, día específico o rango de fechas"
+              aria-label="Filtrar Libro Diario por fecha"
+            >
+              <Calendar className="w-4 h-4" />
+              <span className="hidden sm:inline">Fechas</span>
+            </button>
+
+            <select
+              value={pageSize}
+              onChange={(e) => {
+                setPageSize(Number(e.target.value));
+                setPage(1);
+              }}
+              aria-label="Registros por página"
+              className="bg-slate-800 border border-slate-700 rounded-xl px-2.5 py-2 text-xs font-semibold text-slate-200 min-h-[40px]"
+            >
+              <option value={10}>10 / pág</option>
+              <option value={20}>20 / pág</option>
+              <option value={50}>50 / pág</option>
+              <option value={100}>100 / pág</option>
+            </select>
+          </div>
+        </div>
+
+        {/* Panel de Búsqueda (Lupa) */}
+        {searchOpen && (
+          <div className="relative">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              ref={searchInputRef}
+              type="text"
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
+              placeholder="Buscar cliente, producto, monto (ej: 1.60), ref o billetera..."
+              className="w-full bg-slate-950 border border-slate-700 focus:border-indigo-500 focus:outline-none rounded-xl pl-9 pr-10 py-2.5 text-xs text-white min-h-[44px]"
+            />
+            {searchInput && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchInput("");
+                  setDebouncedQ("");
+                  setPage(1);
+                }}
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white p-1.5"
+                title="Limpiar búsqueda"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Panel de Calendario / Períodos / Rango */}
+        {calendarOpen && (
+          <div className="bg-slate-950/80 border border-slate-800 rounded-xl p-3 space-y-3 text-xs">
+            <div className="space-y-1.5">
+              <p className="text-[11px] font-semibold text-slate-400">Período rápido</p>
+              <div className="flex flex-wrap gap-1.5">
+                {PERIODOS_RAPIDOS.map((p) => {
+                  const active = periodo === p.id && !fechaDesde && !fechaHasta;
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => handleSelectPeriodo(p.id)}
+                      className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border min-h-[34px] ${
+                        active
+                          ? "bg-emerald-600/25 border-emerald-500 text-emerald-200"
+                          : "bg-slate-900 border-slate-700 text-slate-300 hover:bg-slate-800"
+                      }`}
+                    >
+                      {p.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 border-t border-slate-800">
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">Día específico / Desde</label>
+                <input
+                  type="date"
+                  value={fechaDesde}
+                  onChange={(e) => handleChangeFechaDesde(e.target.value)}
+                  className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white text-xs min-h-[40px]"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">Hasta (vacío = solo 1 día)</label>
+                <input
+                  type="date"
+                  value={fechaHasta}
+                  onChange={(e) => handleChangeFechaHasta(e.target.value)}
+                  className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white text-xs min-h-[40px]"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">Tipo de operación</label>
+                <select
+                  value={tipoFiltro}
+                  onChange={(e) => {
+                    setTipoFiltro(e.target.value);
+                    setPage(1);
+                  }}
+                  className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white text-xs min-h-[40px]"
+                >
+                  <option value="todos">Todos los tipos</option>
+                  {Object.entries(TIPO_LABELS).map(([key, info]) => (
+                    <option key={key} value={key}>
+                      {info.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Resumen de filtros activos */}
+        {hayFiltroActivo && (
+          <div className="bg-slate-950/70 border border-indigo-500/25 rounded-xl px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-300">
+              <span>
+                Vista: <strong className="text-white">{etiquetaPeriodoActual()}</strong>
+              </span>
+              {debouncedQ && (
+                <span>
+                  Búsqueda: <strong className="text-indigo-300">"{debouncedQ}"</strong>
+                </span>
+              )}
+              <span className="font-mono text-blue-400">
+                Cap {ledgerData.resumen_capital_usd >= 0 ? "+" : ""}
+                {formatUsd(ledgerData.resumen_capital_usd)}
+              </span>
+              <span className="font-mono text-emerald-400">
+                Gan {ledgerData.resumen_ganancia_usd >= 0 ? "+" : ""}
+                {formatUsd(ledgerData.resumen_ganancia_usd)}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={limpiarFiltros}
+              className="text-rose-300 hover:text-rose-200 font-semibold flex items-center gap-1"
+            >
+              <X className="w-3.5 h-3.5" /> Limpiar
+            </button>
+          </div>
+        )}
+
+        {/* Listado de transacciones */}
+        {loadingLedger && ledgerData.items.length === 0 ? (
+          <p className="text-xs text-slate-400 py-6 text-center">Cargando movimientos...</p>
+        ) : ledgerData.items.length === 0 ? (
+          <p className="text-xs text-slate-400 py-6 text-center border border-dashed border-slate-800 rounded-xl">
+            {hayFiltroActivo
+              ? "No hay movimientos que coincidan con tu búsqueda o filtro de fechas."
+              : "Aún no hay transacciones registradas."}
           </p>
         ) : (
-          <div className="space-y-2">
-            {movimientos.slice(0, 20).map((m) => (
-              <div
-                key={m.id}
-                className="bg-slate-950/60 border border-slate-800 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
-              >
-                <div className="min-w-0 space-y-0.5">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
-                      {m.tipo_movimiento}
-                    </span>
-                    <span className="text-[11px] text-slate-400">
-                      {new Date(m.fecha).toLocaleDateString("es-VE")}
-                    </span>
+          <div className={`space-y-2 transition-opacity ${loadingLedger ? "opacity-60" : "opacity-100"}`}>
+            {ledgerData.items.map((m) => {
+              const badge = TIPO_LABELS[m.tipo_movimiento] || {
+                label: m.tipo_movimiento,
+                cls: "bg-slate-800 text-slate-300 border-slate-700"
+              };
+              return (
+                <div
+                  key={m.id}
+                  className="bg-slate-950/60 border border-slate-800 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                >
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className={`font-semibold text-[10px] px-2 py-0.5 rounded-md border ${badge.cls}`}>
+                        {badge.label}
+                      </span>
+                      <span className="text-[11px] text-slate-400 font-mono">
+                        {new Date(m.fecha).toLocaleDateString("es-VE", {
+                          day: "2-digit",
+                          month: "2-digit",
+                          year: "2-digit"
+                        })}{" "}
+                        {new Date(m.fecha).toLocaleTimeString("es-VE", {
+                          hour: "2-digit",
+                          minute: "2-digit"
+                        })}
+                      </span>
+                      {m.referencia_pago && (
+                        <span className="text-[10px] font-mono bg-slate-800 text-slate-300 px-1.5 py-0.5 rounded">
+                          Ref: {m.referencia_pago}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-slate-200 font-medium break-words">{m.concepto}</p>
                   </div>
-                  <p className="text-slate-200 font-medium break-words">{m.concepto}</p>
-                </div>
-                <div className="flex items-center gap-3 shrink-0 font-mono text-xs">
-                  <span className="font-bold text-white">
-                    {m.moneda_operacion === "VES"
-                      ? formatBs(m.monto_moneda_cuenta)
-                      : formatUsd(m.monto_moneda_cuenta)}
-                  </span>
-                  {m.impacto_capital !== 0 && (
-                    <span className={m.impacto_capital > 0 ? "text-blue-400" : "text-rose-400"}>
-                      Cap {m.impacto_capital > 0 ? "+" : ""}
-                      {formatUsd(m.impacto_capital)}
+                  <div className="flex flex-wrap items-center gap-3 shrink-0 font-mono text-xs">
+                    <span className="font-bold text-white">
+                      {m.moneda_operacion === "VES"
+                        ? formatBs(m.monto_moneda_cuenta)
+                        : formatUsd(m.monto_moneda_cuenta)}
                     </span>
-                  )}
-                  {m.impacto_ganancia !== 0 && (
-                    <span className={m.impacto_ganancia > 0 ? "text-emerald-400" : "text-rose-400"}>
-                      Gan {m.impacto_ganancia > 0 ? "+" : ""}
-                      {formatUsd(m.impacto_ganancia)}
-                    </span>
-                  )}
+                    {m.impacto_capital !== 0 && (
+                      <span className={m.impacto_capital > 0 ? "text-blue-400" : "text-rose-400"}>
+                        Cap {m.impacto_capital > 0 ? "+" : ""}
+                        {formatUsd(m.impacto_capital)}
+                      </span>
+                    )}
+                    {m.impacto_ganancia !== 0 && (
+                      <span className={m.impacto_ganancia > 0 ? "text-emerald-400" : "text-rose-400"}>
+                        Gan {m.impacto_ganancia > 0 ? "+" : ""}
+                        {formatUsd(m.impacto_ganancia)}
+                      </span>
+                    )}
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
+          </div>
+        )}
+
+        {/* Controles de paginación */}
+        {ledgerData.total > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800 text-xs">
+            <span className="text-[11px] text-slate-400">
+              Mostrando <strong className="text-slate-200 font-mono">{rangoDesdeIdx}–{rangoHastaIdx}</strong> de{" "}
+              <strong className="text-slate-200 font-mono">{ledgerData.total}</strong>
+            </span>
+
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={ledgerData.page <= 1 || loadingLedger}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                className="bg-slate-800 hover:bg-slate-700 disabled:opacity-40 border border-slate-700 text-slate-200 px-3 py-2 rounded-xl font-semibold flex items-center gap-1 min-h-[40px]"
+              >
+                <ChevronLeft className="w-4 h-4" />
+                <span>Anterior</span>
+              </button>
+              <span className="font-mono text-[11px] text-slate-300 px-2">
+                {ledgerData.page} / {ledgerData.total_pages}
+              </span>
+              <button
+                type="button"
+                disabled={ledgerData.page >= ledgerData.total_pages || loadingLedger}
+                onClick={() => setPage((p) => Math.min(ledgerData.total_pages, p + 1))}
+                className="bg-slate-800 hover:bg-slate-700 disabled:opacity-40 border border-slate-700 text-slate-200 px-3 py-2 rounded-xl font-semibold flex items-center gap-1 min-h-[40px]"
+              >
+                <span>Siguiente</span>
+                <ChevronRight className="w-4 h-4" />
+              </button>
+            </div>
           </div>
         )}
       </div>
