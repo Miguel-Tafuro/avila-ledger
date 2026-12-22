@@ -31,7 +31,6 @@ const PERIODOS_RAPIDOS = [
 
 const TIPO_LABELS = {
   pago_fiado: { label: "Cobro", cls: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30" },
-  venta_contado: { label: "Venta", cls: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30" },
   compra_inventario: { label: "Compra lote", cls: "bg-indigo-500/15 text-indigo-300 border-indigo-500/30" },
   consumo_propio: { label: "Regalo / Propio", cls: "bg-pink-500/15 text-pink-300 border-pink-500/30" },
   inyeccion_capital: { label: "Ingreso cap.", cls: "bg-blue-500/15 text-blue-300 border-blue-500/30" },
@@ -47,15 +46,16 @@ const TIPO_LABELS = {
 export default function TabTesoreria({ balance, ledgerRefreshKey, onCrearMovimiento, loading }) {
   const [tipoModal, setTipoModal] = useState(null);
 
-  // Estado del Libro Diario paginado + lupa + calendario
+  // Estado del Libro Diario paginado + lupa + etiquetas + calendario
   const [searchOpen, setSearchOpen] = useState(false);
+  const [tagsOpen, setTagsOpen] = useState(false);
   const [calendarOpen, setCalendarOpen] = useState(false);
   const [searchInput, setSearchInput] = useState("");
   const [debouncedQ, setDebouncedQ] = useState("");
   const [periodo, setPeriodo] = useState("todo");
   const [fechaDesde, setFechaDesde] = useState("");
   const [fechaHasta, setFechaHasta] = useState("");
-  const [tipoFiltro, setTipoFiltro] = useState("todos");
+  const [tiposSeleccionados, setTiposSeleccionados] = useState([]);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
 
@@ -97,7 +97,7 @@ export default function TabTesoreria({ balance, ledgerRefreshKey, onCrearMovimie
       if (debouncedQ) params.set("q", debouncedQ);
       if (fechaDesde) params.set("fecha_desde", fechaDesde);
       if (fechaHasta) params.set("fecha_hasta", fechaHasta);
-      if (tipoFiltro && tipoFiltro !== "todos") params.set("tipo_movimiento", tipoFiltro);
+      if (tiposSeleccionados.length > 0) params.set("tipo_movimiento", tiposSeleccionados.join(","));
 
       const resp = await apiRequest(`/api/admin/tesoreria/movimientos/paginado?${params.toString()}`);
       setLedgerData(resp);
@@ -106,7 +106,7 @@ export default function TabTesoreria({ balance, ledgerRefreshKey, onCrearMovimie
     } finally {
       setLoadingLedger(false);
     }
-  }, [page, pageSize, periodo, debouncedQ, fechaDesde, fechaHasta, tipoFiltro]);
+  }, [page, pageSize, periodo, debouncedQ, fechaDesde, fechaHasta, tiposSeleccionados]);
 
   useEffect(() => {
     fetchLedger();
@@ -139,18 +139,26 @@ export default function TabTesoreria({ balance, ledgerRefreshKey, onCrearMovimie
     setPage(1);
   };
 
+  const toggleTipoEtiqueta = (tipoKey) => {
+    setTiposSeleccionados((prev) =>
+      prev.includes(tipoKey) ? prev.filter((t) => t !== tipoKey) : [...prev, tipoKey]
+    );
+    setPage(1);
+  };
+
   const limpiarFiltros = () => {
     setSearchInput("");
     setDebouncedQ("");
     setPeriodo("todo");
     setFechaDesde("");
     setFechaHasta("");
-    setTipoFiltro("todos");
+    setTiposSeleccionados([]);
     setPage(1);
   };
 
-  const hayFiltroFecha = periodo !== "todo" || Boolean(fechaDesde) || Boolean(fechaHasta) || tipoFiltro !== "todos";
-  const hayFiltroActivo = Boolean(debouncedQ) || hayFiltroFecha;
+  const hayFiltroFecha = periodo !== "todo" || Boolean(fechaDesde) || Boolean(fechaHasta);
+  const hayFiltroEtiquetas = tiposSeleccionados.length > 0;
+  const hayFiltroActivo = Boolean(debouncedQ) || hayFiltroFecha || hayFiltroEtiquetas;
 
   const etiquetaPeriodoActual = () => {
     if (fechaDesde && fechaHasta && fechaDesde !== fechaHasta) return `${fechaDesde} → ${fechaHasta}`;
@@ -323,6 +331,28 @@ export default function TabTesoreria({ balance, ledgerRefreshKey, onCrearMovimie
 
             <button
               type="button"
+              onClick={() => setTagsOpen((prev) => !prev)}
+              className={`min-w-[40px] min-h-[40px] px-2.5 rounded-xl border flex items-center justify-center gap-1.5 text-xs font-semibold transition ${
+                tagsOpen || hayFiltroEtiquetas
+                  ? "bg-amber-600/25 border-amber-500 text-amber-200"
+                  : "bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-300"
+              }`}
+              title="Filtrar por etiquetas (Cobro, Retiro, Compra lote, etc.)"
+              aria-label="Filtrar Libro Diario por etiquetas"
+            >
+              <Tag className="w-4 h-4" />
+              <span className="hidden sm:inline">
+                Etiquetas{hayFiltroEtiquetas ? ` (${tiposSeleccionados.length})` : ""}
+              </span>
+              {hayFiltroEtiquetas && (
+                <span className="sm:hidden text-[10px] font-mono bg-amber-500/30 px-1.5 rounded">
+                  {tiposSeleccionados.length}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
               onClick={() => setCalendarOpen((prev) => !prev)}
               className={`min-w-[40px] min-h-[40px] px-2.5 rounded-xl border flex items-center justify-center gap-1.5 text-xs font-semibold transition ${
                 calendarOpen || hayFiltroFecha
@@ -382,6 +412,62 @@ export default function TabTesoreria({ balance, ledgerRefreshKey, onCrearMovimie
           </div>
         )}
 
+        {/* Panel de Filtro por Etiquetas (selección única o múltiple) */}
+        {tagsOpen && (
+          <div className="bg-slate-950/80 border border-slate-800 rounded-xl p-3 space-y-2 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-[11px] font-semibold text-slate-400">
+                Filtrar por etiquetas (puedes elegir una o varias)
+              </p>
+              {hayFiltroEtiquetas && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTiposSeleccionados([]);
+                    setPage(1);
+                  }}
+                  className="text-[11px] text-amber-300 hover:text-amber-200 font-semibold"
+                >
+                  Ver todas
+                </button>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setTiposSeleccionados([]);
+                  setPage(1);
+                }}
+                className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border min-h-[34px] ${
+                  !hayFiltroEtiquetas
+                    ? "bg-white/15 border-white/40 text-white"
+                    : "bg-slate-900 border-slate-700 text-slate-400 hover:bg-slate-800"
+                }`}
+              >
+                Todas
+              </button>
+              {Object.entries(TIPO_LABELS).map(([key, info]) => {
+                const selected = tiposSeleccionados.includes(key);
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => toggleTipoEtiqueta(key)}
+                    className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border min-h-[34px] transition ${
+                      selected
+                        ? `${info.cls} ring-1 ring-white/40`
+                        : "bg-slate-900 border-slate-700 text-slate-300 hover:bg-slate-800"
+                    }`}
+                  >
+                    {info.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         {/* Panel de Calendario / Períodos / Rango */}
         {calendarOpen && (
           <div className="bg-slate-950/80 border border-slate-800 rounded-xl p-3 space-y-3 text-xs">
@@ -408,7 +494,7 @@ export default function TabTesoreria({ balance, ledgerRefreshKey, onCrearMovimie
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 border-t border-slate-800">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2 border-t border-slate-800">
               <div>
                 <label className="block text-[11px] text-slate-400 mb-1">Día específico / Desde</label>
                 <input
@@ -427,24 +513,6 @@ export default function TabTesoreria({ balance, ledgerRefreshKey, onCrearMovimie
                   className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white text-xs min-h-[40px]"
                 />
               </div>
-              <div>
-                <label className="block text-[11px] text-slate-400 mb-1">Tipo de operación</label>
-                <select
-                  value={tipoFiltro}
-                  onChange={(e) => {
-                    setTipoFiltro(e.target.value);
-                    setPage(1);
-                  }}
-                  className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white text-xs min-h-[40px]"
-                >
-                  <option value="todos">Todos los tipos</option>
-                  {Object.entries(TIPO_LABELS).map(([key, info]) => (
-                    <option key={key} value={key}>
-                      {info.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
             </div>
           </div>
         )}
@@ -453,9 +521,19 @@ export default function TabTesoreria({ balance, ledgerRefreshKey, onCrearMovimie
         {hayFiltroActivo && (
           <div className="bg-slate-950/70 border border-indigo-500/25 rounded-xl px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-300">
-              <span>
-                Vista: <strong className="text-white">{etiquetaPeriodoActual()}</strong>
-              </span>
+              {hayFiltroFecha && (
+                <span>
+                  Fechas: <strong className="text-white">{etiquetaPeriodoActual()}</strong>
+                </span>
+              )}
+              {hayFiltroEtiquetas && (
+                <span>
+                  Etiquetas:{" "}
+                  <strong className="text-amber-300">
+                    {tiposSeleccionados.map((k) => TIPO_LABELS[k]?.label || k).join(", ")}
+                  </strong>
+                </span>
+              )}
               {debouncedQ && (
                 <span>
                   Búsqueda: <strong className="text-indigo-300">"{debouncedQ}"</strong>
@@ -503,9 +581,14 @@ export default function TabTesoreria({ balance, ledgerRefreshKey, onCrearMovimie
                 >
                   <div className="min-w-0 space-y-1">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span className={`font-semibold text-[10px] px-2 py-0.5 rounded-md border ${badge.cls}`}>
+                      <button
+                        type="button"
+                        onClick={() => toggleTipoEtiqueta(m.tipo_movimiento)}
+                        title="Clic para filtrar por esta etiqueta"
+                        className={`font-semibold text-[10px] px-2 py-0.5 rounded-md border hover:brightness-125 transition ${badge.cls}`}
+                      >
                         {badge.label}
-                      </span>
+                      </button>
                       <span className="text-[11px] text-slate-400 font-mono">
                         {new Date(m.fecha).toLocaleDateString("es-VE", {
                           day: "2-digit",

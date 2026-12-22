@@ -44,7 +44,7 @@ export default function ModalMovimientoTesoreria({
         monto_destino: "",
         id_cuenta_origen: "",
         id_cuenta_destino: "",
-        afecta_a: tipoMovimiento === "retiro" ? "capital" : "capital",
+        afecta_a: "capital",
         concepto: "",
         referencia_pago: ""
       });
