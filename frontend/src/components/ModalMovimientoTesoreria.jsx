@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { AlertCircle, ArrowRightLeft, X } from "lucide-react";
+import { AlertCircle, ArrowRightLeft, Plus, Trash2, X } from "lucide-react";
 import { formatUsd } from "../api";
 
 const TITULOS_MOVIMIENTO = {
@@ -21,11 +21,11 @@ export default function ModalMovimientoTesoreria({
   onConfirm,
   loading
 }) {
-  const [dosPartes, setDosPartes] = useState(false);
+  const [enPartes, setEnPartes] = useState(false);
+  const [partes, setPartes] = useState(["", ""]);
   const [direccionReinv, setDireccionReinv] = useState("ganancia_a_capital"); // 'ganancia_a_capital' | 'capital_a_ganancia'
   const [form, setForm] = useState({
     monto: "",
-    monto_comision: "",
     monto_destino: "",
     id_cuenta_origen: "",
     id_cuenta_destino: "",
@@ -36,11 +36,11 @@ export default function ModalMovimientoTesoreria({
 
   useEffect(() => {
     if (isOpen) {
-      setDosPartes(false);
+      setEnPartes(false);
+      setPartes(["", ""]);
       setDireccionReinv("ganancia_a_capital");
       setForm({
         monto: "",
-        monto_comision: "",
         monto_destino: "",
         id_cuenta_origen: "",
         id_cuenta_destino: "",
@@ -55,7 +55,7 @@ export default function ModalMovimientoTesoreria({
 
   const requiereOrigen = ["retiro", "gasto_operativo", "transferencia_cuentas"].includes(tipoMovimiento);
   const requiereDestino = ["transferencia_cuentas", "inyeccion"].includes(tipoMovimiento);
-  const permiteDosPartes = ["retiro", "gasto_operativo"].includes(tipoMovimiento);
+  const permitePartes = ["retiro", "gasto_operativo", "inyeccion"].includes(tipoMovimiento);
 
   const cuentaOrigenObj = cuentas.find((c) => String(c.id) === String(form.id_cuenta_origen));
   const cuentaDestinoObj = cuentas.find((c) => String(c.id) === String(form.id_cuenta_destino));
@@ -70,9 +70,13 @@ export default function ModalMovimientoTesoreria({
       : "Moneda de la billetera";
 
   const tasa = Number(tasaUsdBcv || 1);
-  const montoBaseNum = parseFloat(form.monto) || 0;
-  const montoComNum = dosPartes && permiteDosPartes ? parseFloat(form.monto_comision) || 0 : 0;
-  const montoTotalSumado = montoBaseNum + montoComNum;
+  const partesValidas = partes
+    .map((v) => parseFloat(v))
+    .filter((n) => Number.isFinite(n) && n > 0);
+  const montoTotalSumado =
+    enPartes && permitePartes
+      ? partesValidas.reduce((acc, n) => acc + n, 0)
+      : parseFloat(form.monto) || 0;
 
   const monedaSalida = cuentaOrigenObj?.moneda || "USD";
   const montoSalidaUsd =
@@ -126,17 +130,20 @@ export default function ModalMovimientoTesoreria({
 
   const handleSubmit = (e) => {
     e.preventDefault();
-    onConfirm({
+    if (montoTotalSumado <= 0) return;
+
+    const payload = {
       tipo_movimiento: resolveTipoPayload(),
       id_cuenta_origen: form.id_cuenta_origen ? Number(form.id_cuenta_origen) : null,
       id_cuenta_destino: form.id_cuenta_destino ? Number(form.id_cuenta_destino) : null,
-      monto: parseFloat(form.monto),
-      monto_comision: montoComNum > 0 ? montoComNum : null,
+      monto: enPartes && permitePartes ? null : parseFloat(form.monto),
+      partes_monto: enPartes && permitePartes ? partesValidas : null,
       monto_destino: form.monto_destino ? parseFloat(form.monto_destino) : null,
       afecta_a: form.afecta_a,
       concepto: form.concepto.trim(),
       referencia_pago: form.referencia_pago.trim() || null
-    });
+    };
+    onConfirm(payload);
   };
 
   return (
@@ -295,43 +302,86 @@ export default function ModalMovimientoTesoreria({
             </div>
           )}
 
-          {permiteDosPartes && (
+          {permitePartes && (
             <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
-                onClick={() => {
-                  setDosPartes(false);
-                  setForm((prev) => ({ ...prev, monto_comision: "" }));
-                }}
+                onClick={() => setEnPartes(false)}
                 className={`py-2 px-2.5 rounded-xl border text-[11px] font-semibold min-h-[42px] ${
-                  !dosPartes
+                  !enPartes
                     ? "bg-indigo-600/25 border-indigo-500 text-indigo-200"
                     : "bg-slate-800 border-slate-700 text-slate-400"
                 }`}
               >
-                1 pago (Débito / Efec.)
+                Monto total de una
               </button>
               <button
                 type="button"
-                onClick={() => setDosPartes(true)}
+                onClick={() => {
+                  setEnPartes(true);
+                  if (partes.every((p) => !p) && form.monto) {
+                    setPartes([form.monto, ""]);
+                  }
+                }}
                 className={`py-2 px-2.5 rounded-xl border text-[11px] font-semibold min-h-[42px] ${
-                  dosPartes
+                  enPartes
                     ? "bg-emerald-600/25 border-emerald-500 text-emerald-200"
                     : "bg-slate-800 border-slate-700 text-slate-400"
                 }`}
               >
-                2 partes (Pago Móvil + Com.)
+                En distintas partes
               </button>
             </div>
           )}
 
-          <div className={dosPartes && permiteDosPartes ? "grid grid-cols-2 gap-2" : ""}>
+          {enPartes && permitePartes ? (
+            <div className="space-y-2 bg-slate-950/60 border border-slate-800 rounded-xl p-3">
+              <p className="text-[11px] text-slate-400">
+                Anota cada parte ({etiquetaMoneda}) — se sumarán automáticamente:
+              </p>
+              {partes.map((val, idx) => (
+                <div key={idx} className="flex items-center gap-2">
+                  <span className="text-[11px] text-slate-400 font-semibold w-14 shrink-0">
+                    Parte #{idx + 1}
+                  </span>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    inputMode="decimal"
+                    placeholder="0.00"
+                    required={idx === 0}
+                    value={val}
+                    onChange={(e) => {
+                      const next = [...partes];
+                      next[idx] = e.target.value;
+                      setPartes(next);
+                    }}
+                    className="flex-1 bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono text-sm min-h-[42px]"
+                  />
+                  {partes.length > 2 && (
+                    <button
+                      type="button"
+                      onClick={() => setPartes((prev) => prev.filter((_, i) => i !== idx))}
+                      className="w-10 h-10 rounded-xl bg-slate-800 hover:bg-rose-600/30 text-rose-400 flex items-center justify-center shrink-0"
+                      title="Quitar parte"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+              ))}
+              <button
+                type="button"
+                onClick={() => setPartes((prev) => [...prev, ""])}
+                className="w-full bg-slate-800 hover:bg-slate-700 border border-dashed border-slate-600 text-indigo-300 font-semibold py-2 rounded-xl flex items-center justify-center gap-1 min-h-[38px]"
+              >
+                <Plus className="w-3.5 h-3.5" /> Agregar otra parte
+              </button>
+            </div>
+          ) : (
             <div>
-              <label className="block text-slate-400 mb-1">
-                {dosPartes && permiteDosPartes
-                  ? `Monto pago (${etiquetaMoneda}) *`
-                  : `Monto (${etiquetaMoneda}) *`}
-              </label>
+              <label className="block text-slate-400 mb-1">Monto ({etiquetaMoneda}) *</label>
               <input
                 type="number"
                 step="0.01"
@@ -344,31 +394,15 @@ export default function ModalMovimientoTesoreria({
                 required
               />
             </div>
-
-            {dosPartes && permiteDosPartes && (
-              <div>
-                <label className="block text-slate-400 mb-1">Comisión ({etiquetaMoneda})</label>
-                <input
-                  type="number"
-                  step="0.01"
-                  min="0"
-                  inputMode="decimal"
-                  placeholder="0.00"
-                  value={form.monto_comision}
-                  onChange={(e) => setForm({ ...form, monto_comision: e.target.value })}
-                  className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono text-sm min-h-[44px]"
-                />
-              </div>
-            )}
-          </div>
+          )}
 
           {montoTotalSumado > 0 && (
             <div className="bg-slate-950/80 border border-slate-800 rounded-xl px-3 py-2 text-[11px] text-slate-300 space-y-0.5">
-              {dosPartes && permiteDosPartes && montoComNum > 0 && (
-                <p>
-                  Total sumado:{" "}
+              {enPartes && permitePartes && partesValidas.length > 1 && (
+                <p className="break-words">
+                  Total ({partesValidas.length} partes):{" "}
                   <strong className="font-mono text-white">
-                    {montoBaseNum.toFixed(2)} + {montoComNum.toFixed(2)} = {montoTotalSumado.toFixed(2)}{" "}
+                    {partesValidas.map((n) => n.toFixed(2)).join(" + ")} = {montoTotalSumado.toFixed(2)}{" "}
                     {etiquetaMoneda}
                   </strong>
                 </p>
@@ -454,7 +488,7 @@ export default function ModalMovimientoTesoreria({
 
           <button
             type="submit"
-            disabled={loading}
+            disabled={loading || montoTotalSumado <= 0}
             className="w-full bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-bold py-3 rounded-xl transition min-h-[44px]"
           >
             {loading ? "Procesando..." : "Confirmar Operación"}

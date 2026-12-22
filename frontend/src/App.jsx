@@ -231,6 +231,15 @@ export default function App() {
                 (res) => res?.message || "Operación contable registrada."
               )
             }
+            onRevertirMovimiento={(idTx) =>
+              runAction(
+                () =>
+                  apiRequest(`/api/admin/tesoreria/movimientos/${idTx}/revertir`, {
+                    method: "POST"
+                  }),
+                (res) => res?.message || "Operación revertida."
+              )
+            }
           />
         )}
 
@@ -291,6 +300,7 @@ export default function App() {
         {activeTab === "fiados" && (
           <TabFiadosVecinos
             fiados={fiados}
+            vecinos={vecinos}
             cuentas={balance?.cuentas || []}
             pagosMoviles={pagosMoviles}
             tasaUsdBcv={tasa?.tasa_usd_bcv || 1}
@@ -307,6 +317,35 @@ export default function App() {
                     body: JSON.stringify(payload)
                   }),
                 "Pago registrado en Libro Diario."
+              )
+            }
+            onAnularFiado={(idCuenta) =>
+              runAction(
+                () =>
+                  apiRequest(`/api/admin/fiados/${idCuenta}/anular`, {
+                    method: "DELETE"
+                  }),
+                (res) => res?.message || "Factura anulada y stock restaurado."
+              )
+            }
+            onCrearVecino={(payload) =>
+              runAction(
+                () =>
+                  apiRequest("/api/admin/vecinos", {
+                    method: "POST",
+                    body: JSON.stringify(payload)
+                  }),
+                "Vecino registrado."
+              )
+            }
+            onEditarVecino={(idVecino, payload) =>
+              runAction(
+                () =>
+                  apiRequest(`/api/admin/vecinos/${idVecino}`, {
+                    method: "PUT",
+                    body: JSON.stringify(payload)
+                  }),
+                "Datos del vecino actualizados."
               )
             }
           />

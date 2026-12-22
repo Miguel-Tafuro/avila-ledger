@@ -58,8 +58,30 @@ export async function copyToClipboard(text) {
 
 export async function shareViaWhatsApp(text, phone = "") {
   const cleanPhone = String(phone || "").replace(/[^\d]/g, "");
+  const encodedText = encodeURIComponent(text);
+  const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || "");
+
+  // En escritorio, wa.me redirige por una ruta que corrompe emojis UTF-8 de 4 bytes en WhatsApp Web/Desktop.
+  // Abrir web.whatsapp.com/send directo conserva todos los emojis intactos y además copiamos respaldo al portapapeles.
+  if (!isMobile) {
+    try {
+      await copyToClipboard(text);
+    } catch {
+      // Respaldo opcional
+    }
+    const desktopUrl = cleanPhone
+      ? `https://web.whatsapp.com/send?phone=${cleanPhone}&text=${encodedText}`
+      : `https://web.whatsapp.com/send?text=${encodedText}`;
+    window.open(desktopUrl, "_blank", "noopener,noreferrer");
+    return;
+  }
+
   if (cleanPhone) {
-    window.open(`https://wa.me/${cleanPhone}?text=${encodeURIComponent(text)}`, "_blank", "noopener,noreferrer");
+    window.open(
+      `https://api.whatsapp.com/send?phone=${cleanPhone}&text=${encodedText}`,
+      "_blank",
+      "noopener,noreferrer"
+    );
     return;
   }
   if (navigator.share) {
@@ -70,5 +92,5 @@ export async function shareViaWhatsApp(text, phone = "") {
       // Usuario canceló o navegador no soportó share de texto
     }
   }
-  window.open(`https://api.whatsapp.com/send?text=${encodeURIComponent(text)}`, "_blank", "noopener,noreferrer");
+  window.open(`https://api.whatsapp.com/send?text=${encodedText}`, "_blank", "noopener,noreferrer");
 }

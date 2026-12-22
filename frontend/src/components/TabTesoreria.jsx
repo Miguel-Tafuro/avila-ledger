@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ArrowRightLeft,
   Calendar,
   ChevronLeft,
@@ -8,6 +9,7 @@ import {
   MinusCircle,
   Package,
   PlusCircle,
+  RotateCcw,
   Search,
   Tag,
   TrendingUp,
@@ -43,8 +45,15 @@ const TIPO_LABELS = {
   transferencia_cuentas: { label: "Transferencia", cls: "bg-purple-500/15 text-purple-300 border-purple-500/30" }
 };
 
-export default function TabTesoreria({ balance, ledgerRefreshKey, onCrearMovimiento, loading }) {
+export default function TabTesoreria({
+  balance,
+  ledgerRefreshKey,
+  onCrearMovimiento,
+  onRevertirMovimiento,
+  loading
+}) {
   const [tipoModal, setTipoModal] = useState(null);
+  const [rollbackTarget, setRollbackTarget] = useState(null);
 
   // Estado del Libro Diario paginado + lupa + etiquetas + calendario
   const [searchOpen, setSearchOpen] = useState(false);
@@ -608,24 +617,35 @@ export default function TabTesoreria({ balance, ledgerRefreshKey, onCrearMovimie
                     </div>
                     <p className="text-slate-200 font-medium break-words">{m.concepto}</p>
                   </div>
-                  <div className="flex flex-wrap items-center gap-3 shrink-0 font-mono text-xs">
-                    <span className="font-bold text-white">
-                      {m.moneda_operacion === "VES"
-                        ? formatBs(m.monto_moneda_cuenta)
-                        : formatUsd(m.monto_moneda_cuenta)}
-                    </span>
-                    {m.impacto_capital !== 0 && (
-                      <span className={m.impacto_capital > 0 ? "text-blue-400" : "text-rose-400"}>
-                        Cap {m.impacto_capital > 0 ? "+" : ""}
-                        {formatUsd(m.impacto_capital)}
+                  <div className="flex flex-wrap items-center justify-between sm:justify-end gap-3 shrink-0 font-mono text-xs">
+                    <div className="flex flex-wrap items-center gap-3">
+                      <span className="font-bold text-white">
+                        {m.moneda_operacion === "VES"
+                          ? formatBs(m.monto_moneda_cuenta)
+                          : formatUsd(m.monto_moneda_cuenta)}
                       </span>
-                    )}
-                    {m.impacto_ganancia !== 0 && (
-                      <span className={m.impacto_ganancia > 0 ? "text-emerald-400" : "text-rose-400"}>
-                        Gan {m.impacto_ganancia > 0 ? "+" : ""}
-                        {formatUsd(m.impacto_ganancia)}
-                      </span>
-                    )}
+                      {m.impacto_capital !== 0 && (
+                        <span className={m.impacto_capital > 0 ? "text-blue-400" : "text-rose-400"}>
+                          Cap {m.impacto_capital > 0 ? "+" : ""}
+                          {formatUsd(m.impacto_capital)}
+                        </span>
+                      )}
+                      {m.impacto_ganancia !== 0 && (
+                        <span className={m.impacto_ganancia > 0 ? "text-emerald-400" : "text-rose-400"}>
+                          Gan {m.impacto_ganancia > 0 ? "+" : ""}
+                          {formatUsd(m.impacto_ganancia)}
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setRollbackTarget(m)}
+                      className="w-9 h-9 rounded-lg bg-slate-800 hover:bg-rose-600/30 border border-slate-700 text-slate-300 hover:text-rose-300 flex items-center justify-center shrink-0"
+                      title="Deshacer / revertir esta operación (Rollback)"
+                      aria-label="Revertir operación"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                    </button>
                   </div>
                 </div>
               );
@@ -679,6 +699,59 @@ export default function TabTesoreria({ balance, ledgerRefreshKey, onCrearMovimie
         onConfirm={handleConfirm}
         loading={loading}
       />
+
+      {/* Modal Confirmar Rollback / Revertir Movimiento */}
+      {rollbackTarget && (
+        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-slate-900 border border-rose-500/40 rounded-2xl max-w-md w-full p-5 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-400 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div className="space-y-1 min-w-0">
+                <h3 className="font-bold text-white text-sm">¿Deshacer (Rollback) esta operación?</h3>
+                <p className="text-xs text-slate-200 font-semibold break-words">{rollbackTarget.concepto}</p>
+                <p className="text-xs font-mono text-amber-300">
+                  {rollbackTarget.moneda_operacion === "VES"
+                    ? formatBs(rollbackTarget.monto_moneda_cuenta)
+                    : formatUsd(rollbackTarget.monto_moneda_cuenta)}
+                </p>
+                <p className="text-[11px] text-slate-400 leading-relaxed pt-1">
+                  {rollbackTarget.tipo_movimiento === "pago_fiado"
+                    ? "Se descontará este pago de las billeteras (incluyendo todas las partes si fue pago mixto), se revertirá Capital/Ganancia y la factura volverá a quedar abierta en Por Cobrar."
+                    : rollbackTarget.tipo_movimiento === "compra_inventario"
+                    ? "Se devolverá el dinero a la billetera, se restaurará Capital/Ganancia y se restará del inventario el lote comprado."
+                    : rollbackTarget.tipo_movimiento === "consumo_propio"
+                    ? "Se devolverán las unidades al inventario y se revertirá el traspaso Ganancia → Capital."
+                    : "Se restaurarán los saldos de las billeteras afectadas y los valores de Capital y Ganancia."}
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => setRollbackTarget(null)}
+                className="bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-bold py-2.5 rounded-xl text-xs min-h-[44px]"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={loading}
+                onClick={async () => {
+                  const ok = await onRevertirMovimiento(rollbackTarget.id);
+                  if (ok) setRollbackTarget(null);
+                }}
+                className="bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white font-bold py-2.5 rounded-xl text-xs flex items-center justify-center gap-1.5 min-h-[44px]"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Sí, deshacer</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

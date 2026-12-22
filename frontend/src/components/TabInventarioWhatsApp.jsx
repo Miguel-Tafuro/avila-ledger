@@ -46,14 +46,15 @@ export default function TabInventarioWhatsApp({
   const [mensajeEditable, setMensajeEditable] = useState("");
   const [copied, setCopied] = useState(false);
 
-  // Modal Comprar / Surtir lote a nivel de Producto (multi-sabor en 1 solo pago)
+  // Modal Comprar / Surtir lote a nivel de Producto (multi-sabor en 1 solo pago o varias partes)
   const [reponerProd, setReponerProd] = useState(null);
   const [cantidadesLote, setCantidadesLote] = useState({});
+  const [reponerEnPartes, setReponerEnPartes] = useState(false);
+  const [partesReponer, setPartesReponer] = useState(["", ""]);
   const [formReponer, setFormReponer] = useState({
     origen: "compra_tesoreria",
     id_cuenta_origen: "",
     monto_pagado_nativo: "",
-    monto_comision_nativo: "",
     afecta_a: "capital",
     referencia_pago: ""
   });
@@ -169,11 +170,12 @@ export default function TabInventarioWhatsApp({
     });
     setReponerProd(prod);
     setCantidadesLote(initQty);
+    setReponerEnPartes(false);
+    setPartesReponer(["", ""]);
     setFormReponer({
       origen: "compra_tesoreria",
       id_cuenta_origen: defaultW ? String(defaultW.id) : "",
       monto_pagado_nativo: "",
-      monto_comision_nativo: "",
       afecta_a: "capital",
       referencia_pago: ""
     });
@@ -198,22 +200,22 @@ export default function TabInventarioWhatsApp({
 
     if (itemsLote.length === 0) return;
 
-    const comVal = parseFloat(formReponer.monto_comision_nativo);
+    const partesValidas = partesReponer
+      .map((v) => parseFloat(v))
+      .filter((n) => Number.isFinite(n) && n > 0);
+
+    const esCompra = formReponer.origen === "compra_tesoreria";
+    if (esCompra && reponerEnPartes && partesValidas.length === 0) return;
+
     const ok = await onReponerStock({
       items: itemsLote,
       origen: formReponer.origen,
-      id_cuenta_origen:
-        formReponer.origen === "compra_tesoreria" && formReponer.id_cuenta_origen
-          ? Number(formReponer.id_cuenta_origen)
-          : null,
+      id_cuenta_origen: esCompra && formReponer.id_cuenta_origen ? Number(formReponer.id_cuenta_origen) : null,
       monto_pagado_nativo:
-        formReponer.origen === "compra_tesoreria" && formReponer.monto_pagado_nativo
+        esCompra && !reponerEnPartes && formReponer.monto_pagado_nativo
           ? parseFloat(formReponer.monto_pagado_nativo)
           : null,
-      monto_comision_nativo:
-        formReponer.origen === "compra_tesoreria" && Number.isFinite(comVal) && comVal > 0
-          ? comVal
-          : null,
+      partes_monto: esCompra && reponerEnPartes ? partesValidas : null,
       afecta_a: formReponer.afecta_a,
       referencia_pago: formReponer.referencia_pago.trim() || null
     });
@@ -439,28 +441,16 @@ export default function TabInventarioWhatsApp({
                   prod.sabores.map((sab) => (
                     <div
                       key={sab.id}
-                      className="bg-slate-950/70 border border-slate-800 rounded-xl p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                      className="bg-slate-950/70 border border-slate-800 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 text-xs"
                     >
-                      <div className="flex items-center gap-2 min-w-0 flex-1">
-                        <span className="text-base shrink-0">{sab.emoji}</span>
-                        <span className="font-semibold text-slate-100 truncate">{sab.nombre_sabor}</span>
+                      <div className="flex items-start gap-2 min-w-0">
+                        <span className="text-base shrink-0 leading-snug">{sab.emoji}</span>
+                        <span className="font-semibold text-slate-100 break-words leading-snug">
+                          {sab.nombre_sabor}
+                        </span>
                       </div>
 
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {prod.incluir_en_publicidad_ws && (
-                          <button
-                            type="button"
-                            onClick={() => onToggleSaborWs(sab)}
-                            className={`px-2 py-1 rounded-lg text-[10px] font-bold border min-h-[36px] ${
-                              sab.incluir_en_publicidad_ws
-                                ? "bg-emerald-500/15 border-emerald-500/30 text-emerald-300"
-                                : "bg-slate-800 border-slate-700 text-slate-500"
-                            }`}
-                            title="Incluir o excluir este sabor del anuncio de WhatsApp"
-                          >
-                            WS
-                          </button>
-                        )}
+                      <div className="flex items-center justify-between sm:justify-end gap-2 pt-2 sm:pt-0 border-t sm:border-t-0 border-slate-800/70 shrink-0">
                         <div
                           className="flex items-center gap-1 bg-slate-900 border border-slate-800 rounded-lg p-0.5"
                           title="Ajuste rápido de conteo físico (sin mover dinero)"
@@ -475,7 +465,7 @@ export default function TabInventarioWhatsApp({
                             <Minus className="w-3.5 h-3.5" />
                           </button>
                           <span
-                            className={`w-7 text-center font-mono font-bold text-xs ${
+                            className={`w-8 text-center font-mono font-bold text-xs ${
                               sab.stock_actual > 0 ? "text-white" : "text-rose-400"
                             }`}
                           >
@@ -490,30 +480,47 @@ export default function TabInventarioWhatsApp({
                             <Plus className="w-3.5 h-3.5" />
                           </button>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => abrirEditarSabor(prod, sab)}
-                          className="w-9 h-9 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 flex items-center justify-center"
-                          title="Editar sabor"
-                          aria-label={`Editar sabor ${sab.nombre_sabor}`}
-                        >
-                          <Pencil className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setDeleteConfirm({
-                              type: "sabor",
-                              id: sab.id,
-                              label: `${sab.emoji} ${sab.nombre_sabor} (${prod.nombre})`
-                            })
-                          }
-                          className="w-9 h-9 rounded-lg bg-slate-800 hover:bg-rose-600/30 border border-slate-700 text-rose-400 flex items-center justify-center"
-                          title="Eliminar sabor"
-                          aria-label={`Eliminar sabor ${sab.nombre_sabor}`}
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+
+                        <div className="flex items-center gap-1.5">
+                          {prod.incluir_en_publicidad_ws && (
+                            <button
+                              type="button"
+                              onClick={() => onToggleSaborWs(sab)}
+                              className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border min-h-[38px] ${
+                                sab.incluir_en_publicidad_ws
+                                  ? "bg-emerald-500/15 border-emerald-500/30 text-emerald-300"
+                                  : "bg-slate-800 border-slate-700 text-slate-500"
+                              }`}
+                              title="Incluir o excluir este sabor del anuncio de WhatsApp"
+                            >
+                              WS
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => abrirEditarSabor(prod, sab)}
+                            className="w-9 h-9 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 flex items-center justify-center"
+                            title="Editar sabor"
+                            aria-label={`Editar sabor ${sab.nombre_sabor}`}
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDeleteConfirm({
+                                type: "sabor",
+                                id: sab.id,
+                                label: `${sab.emoji} ${sab.nombre_sabor} (${prod.nombre})`
+                              })
+                            }
+                            className="w-9 h-9 rounded-lg bg-slate-800 hover:bg-rose-600/30 border border-slate-700 text-rose-400 flex items-center justify-center"
+                            title="Eliminar sabor"
+                            aria-label={`Eliminar sabor ${sab.nombre_sabor}`}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </div>
                     </div>
                   ))
@@ -714,9 +721,12 @@ export default function TabInventarioWhatsApp({
         );
         const costoRefUsd = totalUnidades * Number(reponerProd.costo_unitario_usd || 0);
         const walletSel = cuentas.find((c) => String(c.id) === String(formReponer.id_cuenta_origen));
-        const montoBase = parseFloat(formReponer.monto_pagado_nativo) || 0;
-        const comisionNum = parseFloat(formReponer.monto_comision_nativo) || 0;
-        const montoTotalNativo = montoBase + comisionNum;
+        const partesValidas = partesReponer
+          .map((v) => parseFloat(v))
+          .filter((n) => Number.isFinite(n) && n > 0);
+        const montoTotalNativo = reponerEnPartes
+          ? partesValidas.reduce((acc, n) => acc + n, 0)
+          : parseFloat(formReponer.monto_pagado_nativo) || 0;
         const tasa = Number(tasaUsdBcv || 1);
         const totalUsdEq = walletSel?.moneda === "USD" ? montoTotalNativo : montoTotalNativo / tasa;
 
@@ -838,10 +848,85 @@ export default function TabInventarioWhatsApp({
                         ))}
                       </select>
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setReponerEnPartes(false)}
+                        className={`py-2 px-2.5 rounded-xl border text-[11px] font-semibold min-h-[40px] ${
+                          !reponerEnPartes
+                            ? "bg-indigo-600/25 border-indigo-500 text-indigo-200"
+                            : "bg-slate-800 border-slate-700 text-slate-400"
+                        }`}
+                      >
+                        Monto total de una
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setReponerEnPartes(true);
+                          if (partesReponer.every((p) => !p) && formReponer.monto_pagado_nativo) {
+                            setPartesReponer([formReponer.monto_pagado_nativo, ""]);
+                          }
+                        }}
+                        className={`py-2 px-2.5 rounded-xl border text-[11px] font-semibold min-h-[40px] ${
+                          reponerEnPartes
+                            ? "bg-emerald-600/25 border-emerald-500 text-emerald-200"
+                            : "bg-slate-800 border-slate-700 text-slate-400"
+                        }`}
+                      >
+                        En distintas partes
+                      </button>
+                    </div>
+
+                    {reponerEnPartes ? (
+                      <div className="space-y-2 bg-slate-950/60 border border-slate-800 rounded-xl p-3">
+                        <p className="text-[11px] text-slate-400">
+                          Anota cada parte ({walletSel?.moneda || "VES"}) — se sumarán automáticamente:
+                        </p>
+                        {partesReponer.map((val, idx) => (
+                          <div key={idx} className="flex items-center gap-2">
+                            <span className="text-[11px] text-slate-400 font-semibold w-14 shrink-0">
+                              Parte #{idx + 1}
+                            </span>
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="0.01"
+                              inputMode="decimal"
+                              placeholder="0.00"
+                              required={idx === 0}
+                              value={val}
+                              onChange={(e) => {
+                                const next = [...partesReponer];
+                                next[idx] = e.target.value;
+                                setPartesReponer(next);
+                              }}
+                              className="flex-1 bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono min-h-[42px]"
+                            />
+                            {partesReponer.length > 2 && (
+                              <button
+                                type="button"
+                                onClick={() => setPartesReponer((prev) => prev.filter((_, i) => i !== idx))}
+                                className="w-10 h-10 rounded-xl bg-slate-800 hover:bg-rose-600/30 text-rose-400 flex items-center justify-center shrink-0"
+                                title="Quitar parte"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={() => setPartesReponer((prev) => [...prev, ""])}
+                          className="w-full bg-slate-800 hover:bg-slate-700 border border-dashed border-slate-600 text-indigo-300 font-semibold py-2 rounded-xl flex items-center justify-center gap-1 min-h-[38px]"
+                        >
+                          <Plus className="w-3.5 h-3.5" /> Agregar otra parte
+                        </button>
+                      </div>
+                    ) : (
                       <div>
                         <label className="block text-slate-400 mb-1">
-                          Pago principal ({walletSel?.moneda || "VES"}) *
+                          Monto total pagado ({walletSel?.moneda || "VES"}) *
                         </label>
                         <input
                           type="number"
@@ -857,36 +942,19 @@ export default function TabInventarioWhatsApp({
                           className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono min-h-[44px]"
                         />
                       </div>
-                      <div>
-                        <label className="block text-slate-400 mb-1">
-                          Comisión / 2do monto (opc.)
-                        </label>
-                        <input
-                          type="number"
-                          step="0.01"
-                          min="0"
-                          inputMode="decimal"
-                          placeholder="Ej: 4.50 (Pago Móvil)"
-                          value={formReponer.monto_comision_nativo}
-                          onChange={(e) =>
-                            setFormReponer({ ...formReponer, monto_comision_nativo: e.target.value })
-                          }
-                          className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono min-h-[44px]"
-                        />
-                      </div>
-                    </div>
+                    )}
 
                     {montoTotalNativo > 0 && (
                       <div className="bg-slate-950/90 border border-slate-800 rounded-xl px-3 py-2 text-[11px] text-slate-300 flex flex-wrap justify-between gap-1">
-                        <span>
+                        <span className="break-words">
                           Total a descontar:{" "}
                           <strong className="font-mono text-white">
                             {montoTotalNativo.toFixed(2)} {walletSel?.moneda || ""}
                           </strong>
-                          {comisionNum > 0 && (
+                          {reponerEnPartes && partesValidas.length > 1 && (
                             <span className="text-slate-400">
                               {" "}
-                              ({montoBase.toFixed(2)} + {comisionNum.toFixed(2)})
+                              ({partesValidas.map((n) => n.toFixed(2)).join(" + ")})
                             </span>
                           )}
                         </span>
