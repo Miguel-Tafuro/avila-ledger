@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 
 # =============================================================================
-# 1. AUTHENTICATION (MAGIC LINK)
+# 1. AUTHENTICATION (MAGIC LINK + CODIGO DE 6 DIGITOS)
 # =============================================================================
 
 class MagicLinkRequest(BaseModel):
@@ -15,7 +15,27 @@ class MagicLinkRequest(BaseModel):
 
 class MagicLinkResponse(BaseModel):
     message: str
+    email_sent: bool = False
+    expires_in_minutes: int = 15
     dev_magic_link: Optional[str] = None
+    dev_otp_code: Optional[str] = None
+
+
+class MagicLinkTokenVerifyRequest(BaseModel):
+    token: str = Field(..., min_length=10, max_length=256)
+
+
+class MagicLinkCodeVerifyRequest(BaseModel):
+    email: str = Field(..., min_length=5, max_length=160)
+    code: str = Field(..., min_length=6, max_length=10)
+
+    @field_validator("code")
+    @classmethod
+    def normalize_code(cls, v: str) -> str:
+        digits = "".join(ch for ch in v if ch.isdigit())
+        if len(digits) != 6:
+            raise ValueError("El código debe tener exactamente 6 dígitos.")
+        return digits
 
 
 class AuthSessionResponse(BaseModel):

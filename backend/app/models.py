@@ -45,6 +45,8 @@ class MagicLinkToken(Base):
     id = Column(Integer, primary_key=True, index=True)
     email = Column(String(160), nullable=False, index=True)
     token_hash = Column(String(128), unique=True, nullable=False, index=True)
+    otp_hash = Column(String(128), nullable=True, index=True)
+    otp_intentos = Column(Integer, default=0, nullable=False)
     expira_en = Column(DateTime(timezone=True), nullable=False)
     usado = Column(Boolean, default=False, nullable=False)
     creado_en = Column(DateTime(timezone=True), default=func.now())

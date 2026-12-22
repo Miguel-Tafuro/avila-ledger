@@ -21,9 +21,11 @@ from .services import accounting, auth, rates, whatsapp
 async def lifespan(_app: FastAPI):
     Base.metadata.create_all(bind=engine)
     ensure_schema_migrations(engine)
+    cfg = get_settings()
+    auth.validate_production_security(cfg)
     db = SessionLocal()
     try:
-        run_seed(db, get_settings())
+        run_seed(db, cfg)
     finally:
         db.close()
     yield
@@ -32,15 +34,17 @@ async def lifespan(_app: FastAPI):
 settings = get_settings()
 app = FastAPI(
     title="Ávila Ledger API",
-    version="1.3.0",
+    version="1.4.0",
     description="API de Tesorería Capital-First, Tasas BCV/USDT, Inventario por Sabores, Facturero WhatsApp y Fiados.",
     lifespan=lifespan,
+    docs_url=None if settings.is_production else "/docs",
+    redoc_url=None if settings.is_production else "/redoc",
+    openapi_url=None if settings.is_production else "/openapi.json",
 )
 
-origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=origins or ["*"],
+    allow_origins=settings.effective_cors_origins or ["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -52,8 +56,15 @@ app.add_middleware(
 # =============================================================================
 
 @app.get("/api/health")
-def health_check():
-    return {"status": "ok", "app": "Ávila Ledger", "version": "1.3.0", "timestamp": datetime.now(timezone.utc)}
+def health_check(cfg: Settings = Depends(get_settings)):
+    return {
+        "status": "ok",
+        "app": "Ávila Ledger",
+        "version": "1.4.0",
+        "env": cfg.app_env,
+        "email_provider": cfg.active_email_provider,
+        "timestamp": datetime.now(timezone.utc),
+    }
 
 
 @app.post("/api/auth/magic-link", response_model=schemas.MagicLinkResponse)
@@ -62,10 +73,16 @@ def send_magic_link(
     db: Session = Depends(get_db),
     cfg: Settings = Depends(get_settings),
 ):
-    dev_link = auth.request_magic_link(datos.email, db, cfg)
+    dev_link, dev_otp, email_sent = auth.request_magic_link(datos.email, db, cfg)
     return schemas.MagicLinkResponse(
-        message="Si el correo está autorizado, recibirás un Magic Link válido por 15 minutos.",
+        message=(
+            f"Si el correo está autorizado, recibirás un enlace y un código de 6 dígitos "
+            f"válidos por {cfg.magic_link_expire_minutes} minutos."
+        ),
+        email_sent=email_sent,
+        expires_in_minutes=cfg.magic_link_expire_minutes,
         dev_magic_link=dev_link,
+        dev_otp_code=dev_otp,
     )
 
 
@@ -76,11 +93,43 @@ def verify_magic_link(
     db: Session = Depends(get_db),
     cfg: Settings = Depends(get_settings),
 ):
-    jwt_token = auth.verify_magic_link_token(token, db, cfg)
+    jwt_token, email = auth.verify_magic_link_token(token, db, cfg)
     auth.set_session_cookie(response, jwt_token, cfg)
     return schemas.AuthSessionResponse(
         authenticated=True,
-        email=cfg.admin_email,
+        email=email,
+        negocio_nombre=cfg.negocio_nombre,
+    )
+
+
+@app.post("/api/auth/verify", response_model=schemas.AuthSessionResponse)
+def verify_magic_link_post(
+    datos: schemas.MagicLinkTokenVerifyRequest,
+    response: Response,
+    db: Session = Depends(get_db),
+    cfg: Settings = Depends(get_settings),
+):
+    jwt_token, email = auth.verify_magic_link_token(datos.token, db, cfg)
+    auth.set_session_cookie(response, jwt_token, cfg)
+    return schemas.AuthSessionResponse(
+        authenticated=True,
+        email=email,
+        negocio_nombre=cfg.negocio_nombre,
+    )
+
+
+@app.post("/api/auth/verify-code", response_model=schemas.AuthSessionResponse)
+def verify_magic_link_code_endpoint(
+    datos: schemas.MagicLinkCodeVerifyRequest,
+    response: Response,
+    db: Session = Depends(get_db),
+    cfg: Settings = Depends(get_settings),
+):
+    jwt_token, email = auth.verify_magic_link_code(datos.email, datos.code, db, cfg)
+    auth.set_session_cookie(response, jwt_token, cfg)
+    return schemas.AuthSessionResponse(
+        authenticated=True,
+        email=email,
         negocio_nombre=cfg.negocio_nombre,
     )
 
@@ -98,8 +147,11 @@ def auth_me(
 
 
 @app.post("/api/auth/logout")
-def logout(response: Response):
-    auth.clear_session_cookie(response)
+def logout(
+    response: Response,
+    cfg: Settings = Depends(get_settings),
+):
+    auth.clear_session_cookie(response, cfg)
     return {"message": "Sesión cerrada."}
 
 
