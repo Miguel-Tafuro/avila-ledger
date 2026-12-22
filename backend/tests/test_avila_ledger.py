@@ -857,3 +857,94 @@ def test_libro_diario_paginado_busqueda_y_filtros_fecha(client):
         f"/api/admin/tesoreria/movimientos/paginado?fecha_desde={d_120.isoformat()}&fecha_hasta={d_45.isoformat()}"
     ).json()
     assert q_range["total"] == 2
+
+
+def test_inyeccion_ganancia_reclasificacion_y_desborde_automatico(client):
+    client.put("/api/admin/tasas/manual", json={"tasa_usd_bcv": 100, "tasa_eur_bcv": 108})
+    bal_ini = client.get("/api/admin/tesoreria/balance").json()
+    usd_id = next(c["id"] for c in bal_ini["cuentas"] if c["tipo"] == "efectivo_usd")
+
+    # 1. Inyección a Capital ($11.25) e Inyección directa a Ganancia ($9.00) -> liquidez $20.25
+    r_cap = client.post(
+        "/api/admin/tesoreria/movimientos",
+        json={
+            "tipo_movimiento": "inyeccion_capital",
+            "id_cuenta_destino": usd_id,
+            "monto": 11.25,
+            "concepto": "Capital inicial",
+        },
+    )
+    assert r_cap.status_code == 201
+
+    r_gan = client.post(
+        "/api/admin/tesoreria/movimientos",
+        json={
+            "tipo_movimiento": "inyeccion_ganancia",
+            "id_cuenta_destino": usd_id,
+            "monto": 9.00,
+            "concepto": "Ingreso extra a ganancia",
+        },
+    )
+    assert r_gan.status_code == 201
+
+    b1 = client.get("/api/admin/tesoreria/balance").json()
+    assert b1["capital_liquido_usd"] == 11.25
+    assert b1["ganancia_liquida_usd"] == 9.00
+
+    # 2. Desborde Ganancia -> Capital: retiro de $12.00 desde Ganancia (solo hay $9.00) -> $9.00 Gan + $3.00 Cap
+    r_burger = client.post(
+        "/api/admin/tesoreria/movimientos",
+        json={
+            "tipo_movimiento": "retiro_ganancia",
+            "id_cuenta_origen": usd_id,
+            "monto": 12.00,
+            "concepto": "Hamburguesa",
+        },
+    )
+    assert r_burger.status_code == 201
+    jb = r_burger.json()
+    assert jb["impacto_ganancia_usd"] == -9.00
+    assert jb["impacto_capital_usd"] == -3.00
+    assert jb["desborde_usd"] == 3.00
+
+    b2 = client.get("/api/admin/tesoreria/balance").json()
+    assert b2["capital_liquido_usd"] == 8.25
+    assert b2["ganancia_liquida_usd"] == 0.00
+    assert b2["liquidez_total_usd"] == 8.25
+
+    # 3. Reclasificación manual Capital -> Ganancia ($5.00 sin mover billeteras)
+    r_c2g = client.post(
+        "/api/admin/tesoreria/movimientos",
+        json={
+            "tipo_movimiento": "capital_a_ganancia",
+            "monto": 5.00,
+            "concepto": "Ajuste manual cap a gan",
+        },
+    )
+    assert r_c2g.status_code == 201
+
+    b3 = client.get("/api/admin/tesoreria/balance").json()
+    assert b3["capital_liquido_usd"] == 3.25
+    assert b3["ganancia_liquida_usd"] == 5.00
+    assert b3["liquidez_total_usd"] == 8.25
+
+    # 4. Desborde Capital -> Ganancia: compra/retiro de $6.00 desde Capital (solo hay $3.25) -> $3.25 Cap + $2.75 Gan
+    r_compra = client.post(
+        "/api/admin/tesoreria/movimientos",
+        json={
+            "tipo_movimiento": "retiro_capital",
+            "id_cuenta_origen": usd_id,
+            "monto": 6.00,
+            "concepto": "Compra grande mercancía",
+        },
+    )
+    assert r_compra.status_code == 201
+    jc = r_compra.json()
+    assert jc["impacto_capital_usd"] == -3.25
+    assert jc["impacto_ganancia_usd"] == -2.75
+    assert jc["desborde_usd"] == 2.75
+
+    b4 = client.get("/api/admin/tesoreria/balance").json()
+    assert b4["capital_liquido_usd"] == 0.00
+    assert b4["ganancia_liquida_usd"] == 2.25
+    assert b4["liquidez_total_usd"] == 2.25
