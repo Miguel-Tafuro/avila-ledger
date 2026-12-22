@@ -744,3 +744,116 @@ def test_efecto_cambiario_es_diario_y_no_acumula_historico(client):
     client.put("/api/admin/tasas/manual", json={"tasa_usd_bcv": 80, "tasa_eur_bcv": 86})
     bal_same = client.get("/api/admin/tesoreria/balance").json()
     assert bal_same["ajuste_cambiario_usd"] == 0.0
+
+
+def test_libro_diario_paginado_busqueda_y_filtros_fecha(client):
+    from datetime import datetime, timedelta, timezone
+    from app import models
+    from app.services.rates import CARACAS_TZ, today_caracas
+
+    client.put("/api/admin/tasas/manual", json={"tasa_usd_bcv": 100, "tasa_eur_bcv": 108})
+    bal = client.get("/api/admin/tesoreria/balance").json()
+    banco_id = next(c["id"] for c in bal["cuentas"] if c["tipo"] == "banco_ves")
+    usd_id = next(c["id"] for c in bal["cuentas"] if c["tipo"] == "efectivo_usd")
+
+    # 1. Crear factura a vecino con producto específico ("Torta helada") y pagarla -> genera 1 pago_fiado
+    vec = client.post("/api/admin/vecinos", json={"nombre": "Lucia Busqueda"}).json()
+    productos = client.get("/api/admin/inventario/productos").json()
+    torta = next(p for p in productos if "Torta" in p["nombre"])
+    torta_sabor = torta["sabores"][0]
+
+    cuenta = client.post(
+        "/api/admin/fiados/agregar",
+        json={"id_vecino": vec["id"], "items": [{"id_sabor_variante": torta_sabor["id"], "cantidad": 1}]},
+    ).json()
+    p_resp = client.post(
+        f"/api/admin/fiados/{cuenta['id']}/pagar",
+        json={
+            "pagos": [{"id_cuenta_destino": banco_id, "monto_recibido_nativo": 200.00, "referencia_pago": "REF-TORTA-99"}],
+            "es_abono_parcial": False,
+        },
+    )
+    assert p_resp.status_code == 200
+
+    # 2. Crear 12 inyecciones adicionales para probar paginación (total 13 asientos hoy)
+    for i in range(12):
+        r = client.post(
+            "/api/admin/tesoreria/movimientos",
+            json={
+                "tipo_movimiento": "inyeccion_capital",
+                "id_cuenta_destino": usd_id,
+                "monto": 1.00 + i,
+                "concepto": f"Aporte prueba #{i + 1}",
+            },
+        )
+        assert r.status_code == 201
+
+    # 3. Insertar 1 asiento antiguo (hace 45 días) y 1 muy antiguo (hace 120 días) para probar períodos y día específico
+    hoy = today_caracas()
+    d_45 = hoy - timedelta(days=45)
+    d_120 = hoy - timedelta(days=120)
+    db = SessionLocal()
+    try:
+        for d_target, label, amt in [
+            (d_45, "Movimiento hace 45 dias", Decimal("7.77")),
+            (d_120, "Movimiento hace 120 dias", Decimal("9.99")),
+        ]:
+            dt_utc = datetime(d_target.year, d_target.month, d_target.day, 12, 0, tzinfo=CARACAS_TZ).astimezone(timezone.utc)
+            db.add(
+                models.TransaccionLibroDiario(
+                    fecha=dt_utc.replace(tzinfo=None),
+                    tipo_movimiento="inyeccion_capital",
+                    id_cuenta_destino=usd_id,
+                    moneda_operacion="USD",
+                    monto_moneda_cuenta=amt,
+                    tasa_bcv_aplicada=Decimal("100.0000"),
+                    monto_usd_equivalente=amt,
+                    impacto_capital=amt,
+                    impacto_ganancia=Decimal("0.00"),
+                    concepto=label,
+                )
+            )
+        db.commit()
+    finally:
+        db.close()
+
+    # Paginación: 15 totales, page_size=10 -> página 1 tiene 10, página 2 tiene 5
+    p1 = client.get("/api/admin/tesoreria/movimientos/paginado?page=1&page_size=10").json()
+    assert p1["total"] == 15
+    assert p1["total_pages"] == 2
+    assert len(p1["items"]) == 10
+
+    p2 = client.get("/api/admin/tesoreria/movimientos/paginado?page=2&page_size=10").json()
+    assert p2["page"] == 2
+    assert len(p2["items"]) == 5
+
+    # Búsqueda por nombre de cliente
+    q_cli = client.get("/api/admin/tesoreria/movimientos/paginado?q=Lucia").json()
+    assert q_cli["total"] == 1
+    assert q_cli["items"][0]["referencia_pago"] == "REF-TORTA-99"
+
+    # Búsqueda por nombre de producto dentro de un pago_fiado (vía DetalleCuentaVecino)
+    q_prod = client.get("/api/admin/tesoreria/movimientos/paginado?q=Torta").json()
+    assert q_prod["total"] == 1
+    assert "Lucia Busqueda" in q_prod["items"][0]["concepto"]
+
+    # Búsqueda por monto exacto en formato coma venezolana ("7,77")
+    q_amt = client.get("/api/admin/tesoreria/movimientos/paginado?q=7,77").json()
+    assert q_amt["total"] == 1
+    assert q_amt["items"][0]["concepto"] == "Movimiento hace 45 dias"
+
+    # Filtro por período "hoy" (13), "trimestre" (14: hoy + hace 45d) y "anio" (15: todos)
+    assert client.get("/api/admin/tesoreria/movimientos/paginado?periodo=hoy").json()["total"] == 13
+    assert client.get("/api/admin/tesoreria/movimientos/paginado?periodo=trimestre").json()["total"] == 14
+    assert client.get("/api/admin/tesoreria/movimientos/paginado?periodo=anio").json()["total"] == 15
+
+    # Filtro por día específico (solo fecha_desde = d_45)
+    q_day = client.get(f"/api/admin/tesoreria/movimientos/paginado?fecha_desde={d_45.isoformat()}").json()
+    assert q_day["total"] == 1
+    assert q_day["items"][0]["concepto"] == "Movimiento hace 45 dias"
+
+    # Filtro por rango de fechas (d_120 .. d_45 -> 2 registros)
+    q_range = client.get(
+        f"/api/admin/tesoreria/movimientos/paginado?fecha_desde={d_120.isoformat()}&fecha_hasta={d_45.isoformat()}"
+    ).json()
+    assert q_range["total"] == 2
