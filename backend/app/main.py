@@ -1,12 +1,13 @@
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+import math
 from typing import List, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Response, status
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import or_
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy import String, cast, exists, func, or_
+from sqlalchemy.orm import Session, aliased, joinedload
 
 from . import models, schemas
 from .config import Settings, get_settings
@@ -156,6 +157,93 @@ def get_balance_tesoreria(
     return accounting.calcular_balance_tesoreria(db)
 
 
+def _serialize_movimiento(r: models.TransaccionLibroDiario) -> schemas.TransaccionLibroDiarioResponse:
+    return schemas.TransaccionLibroDiarioResponse(
+        id=r.id,
+        fecha=r.fecha,
+        tipo_movimiento=r.tipo_movimiento,
+        cuenta_origen=r.cuenta_origen.nombre if r.cuenta_origen else None,
+        cuenta_destino=r.cuenta_destino.nombre if r.cuenta_destino else None,
+        moneda_operacion=r.moneda_operacion,
+        monto_moneda_cuenta=float(r.monto_moneda_cuenta),
+        tasa_bcv_aplicada=float(r.tasa_bcv_aplicada),
+        monto_usd_equivalente=float(r.monto_usd_equivalente),
+        impacto_capital=float(r.impacto_capital),
+        impacto_ganancia=float(r.impacto_ganancia),
+        concepto=r.concepto,
+        referencia_pago=r.referencia_pago,
+        notas=r.notas,
+    )
+
+
+def _to_db_utc(dt_utc: datetime, db: Session) -> datetime:
+    """Ajusta tzinfo según dialecto (naive UTC en SQLite, aware UTC en PostgreSQL)."""
+    bind = db.get_bind()
+    if bind is not None and bind.dialect.name == "sqlite":
+        return dt_utc.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt_utc.astimezone(timezone.utc)
+
+
+def _resolver_rango_fechas_caracas(
+    periodo: str,
+    fecha_desde: Optional[date],
+    fecha_hasta: Optional[date],
+) -> tuple[Optional[datetime], Optional[datetime]]:
+    """Convierte períodos rápidos o día/rango específico en límites UTC [inicio, fin_exclusivo)."""
+    hoy = rates.today_caracas()
+
+    if fecha_desde is not None or fecha_hasta is not None:
+        start_d = fecha_desde or fecha_hasta
+        end_d = fecha_hasta or fecha_desde
+        if end_d < start_d:
+            start_d, end_d = end_d, start_d
+        inicio = datetime(start_d.year, start_d.month, start_d.day, tzinfo=rates.CARACAS_TZ).astimezone(timezone.utc)
+        fin_excl = datetime(end_d.year, end_d.month, end_d.day, tzinfo=rates.CARACAS_TZ) + timedelta(days=1)
+        return inicio, fin_excl.astimezone(timezone.utc)
+
+    if periodo == "hoy":
+        inicio = datetime(hoy.year, hoy.month, hoy.day, tzinfo=rates.CARACAS_TZ)
+        return inicio.astimezone(timezone.utc), (inicio + timedelta(days=1)).astimezone(timezone.utc)
+
+    if periodo == "semana":
+        start_d = hoy - timedelta(days=6)
+        inicio = datetime(start_d.year, start_d.month, start_d.day, tzinfo=rates.CARACAS_TZ)
+        fin = datetime(hoy.year, hoy.month, hoy.day, tzinfo=rates.CARACAS_TZ) + timedelta(days=1)
+        return inicio.astimezone(timezone.utc), fin.astimezone(timezone.utc)
+
+    if periodo == "mes":
+        inicio = datetime(hoy.year, hoy.month, 1, tzinfo=rates.CARACAS_TZ)
+        fin = datetime(hoy.year, hoy.month, hoy.day, tzinfo=rates.CARACAS_TZ) + timedelta(days=1)
+        return inicio.astimezone(timezone.utc), fin.astimezone(timezone.utc)
+
+    if periodo == "mes_anterior":
+        primer_dia_este_mes = date(hoy.year, hoy.month, 1)
+        ultimo_dia_mes_ant = primer_dia_este_mes - timedelta(days=1)
+        inicio = datetime(ultimo_dia_mes_ant.year, ultimo_dia_mes_ant.month, 1, tzinfo=rates.CARACAS_TZ)
+        fin = datetime(primer_dia_este_mes.year, primer_dia_este_mes.month, 1, tzinfo=rates.CARACAS_TZ)
+        return inicio.astimezone(timezone.utc), fin.astimezone(timezone.utc)
+
+    if periodo == "ultimo_mes":
+        start_d = hoy - timedelta(days=29)
+        inicio = datetime(start_d.year, start_d.month, start_d.day, tzinfo=rates.CARACAS_TZ)
+        fin = datetime(hoy.year, hoy.month, hoy.day, tzinfo=rates.CARACAS_TZ) + timedelta(days=1)
+        return inicio.astimezone(timezone.utc), fin.astimezone(timezone.utc)
+
+    if periodo == "trimestre":
+        start_d = hoy - timedelta(days=89)
+        inicio = datetime(start_d.year, start_d.month, start_d.day, tzinfo=rates.CARACAS_TZ)
+        fin = datetime(hoy.year, hoy.month, hoy.day, tzinfo=rates.CARACAS_TZ) + timedelta(days=1)
+        return inicio.astimezone(timezone.utc), fin.astimezone(timezone.utc)
+
+    if periodo == "anio":
+        start_d = hoy - timedelta(days=364)
+        inicio = datetime(start_d.year, start_d.month, start_d.day, tzinfo=rates.CARACAS_TZ)
+        fin = datetime(hoy.year, hoy.month, hoy.day, tzinfo=rates.CARACAS_TZ) + timedelta(days=1)
+        return inicio.astimezone(timezone.utc), fin.astimezone(timezone.utc)
+
+    return None, None
+
+
 @app.get("/api/admin/tesoreria/movimientos", response_model=List[schemas.TransaccionLibroDiarioResponse])
 def listar_movimientos_libro_diario(
     limite: int = Query(default=50, ge=1, le=200),
@@ -172,25 +260,126 @@ def listar_movimientos_libro_diario(
         .limit(limite)
         .all()
     )
-    return [
-        schemas.TransaccionLibroDiarioResponse(
-            id=r.id,
-            fecha=r.fecha,
-            tipo_movimiento=r.tipo_movimiento,
-            cuenta_origen=r.cuenta_origen.nombre if r.cuenta_origen else None,
-            cuenta_destino=r.cuenta_destino.nombre if r.cuenta_destino else None,
-            moneda_operacion=r.moneda_operacion,
-            monto_moneda_cuenta=float(r.monto_moneda_cuenta),
-            tasa_bcv_aplicada=float(r.tasa_bcv_aplicada),
-            monto_usd_equivalente=float(r.monto_usd_equivalente),
-            impacto_capital=float(r.impacto_capital),
-            impacto_ganancia=float(r.impacto_ganancia),
-            concepto=r.concepto,
-            referencia_pago=r.referencia_pago,
-            notas=r.notas,
+    return [_serialize_movimiento(r) for r in rows]
+
+
+@app.get("/api/admin/tesoreria/movimientos/paginado", response_model=schemas.LibroDiarioPaginadoResponse)
+def listar_movimientos_libro_diario_paginado(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=10, ge=1, le=100),
+    q: Optional[str] = Query(default=None, max_length=120),
+    periodo: str = Query(
+        default="todo",
+        pattern="^(todo|hoy|semana|mes|mes_anterior|ultimo_mes|trimestre|anio|personalizado)$",
+    ),
+    fecha_desde: Optional[date] = Query(default=None),
+    fecha_hasta: Optional[date] = Query(default=None),
+    tipo_movimiento: Optional[str] = Query(default=None, max_length=40),
+    db: Session = Depends(get_db),
+    _admin: str = Depends(auth.get_current_admin),
+):
+    tx = models.TransaccionLibroDiario
+    query = db.query(tx)
+
+    inicio_utc, fin_excl_utc = _resolver_rango_fechas_caracas(periodo, fecha_desde, fecha_hasta)
+    if inicio_utc is not None:
+        query = query.filter(tx.fecha >= _to_db_utc(inicio_utc, db))
+    if fin_excl_utc is not None:
+        query = query.filter(tx.fecha < _to_db_utc(fin_excl_utc, db))
+
+    if tipo_movimiento and tipo_movimiento.strip() and tipo_movimiento != "todos":
+        query = query.filter(tx.tipo_movimiento == tipo_movimiento.strip())
+
+    if q and q.strip():
+        term = q.strip()
+        pattern = f"%{term}%"
+        c_orig_alias = aliased(models.CuentaFinanciera)
+        c_dest_alias = aliased(models.CuentaFinanciera)
+        det_exists = exists().where(
+            models.DetalleCuentaVecino.id_cuenta_vecino == tx.id_cuenta_vecino,
+            models.DetalleCuentaVecino.descripcion_item.ilike(pattern),
         )
-        for r in rows
-    ]
+        vecino_exists = exists().where(
+            models.CuentaVecino.id == tx.id_cuenta_vecino,
+            or_(
+                models.CuentaVecino.etiqueta_cliente.ilike(pattern),
+                exists().where(
+                    models.Vecino.id == models.CuentaVecino.id_vecino,
+                    models.Vecino.nombre.ilike(pattern),
+                ),
+            ),
+        )
+        wallet_orig_exists = exists().where(
+            c_orig_alias.id == tx.id_cuenta_origen,
+            c_orig_alias.nombre.ilike(pattern),
+        )
+        wallet_dest_exists = exists().where(
+            c_dest_alias.id == tx.id_cuenta_destino,
+            c_dest_alias.nombre.ilike(pattern),
+        )
+
+        conds = [
+            tx.concepto.ilike(pattern),
+            tx.referencia_pago.ilike(pattern),
+            tx.notas.ilike(pattern),
+            tx.tipo_movimiento.ilike(pattern),
+            cast(tx.monto_moneda_cuenta, String).ilike(pattern),
+            cast(tx.monto_usd_equivalente, String).ilike(pattern),
+            det_exists,
+            vecino_exists,
+            wallet_orig_exists,
+            wallet_dest_exists,
+        ]
+
+        # Soporte para búsqueda numérica en formato venezolano o punto decimal (ej. "1,60" o "1.60" o "$2")
+        num_clean = term.replace("$", "").replace("Bs.", "").replace("Bs", "").strip()
+        if "," in num_clean and "." in num_clean:
+            num_norm = num_clean.replace(".", "").replace(",", ".")
+        else:
+            num_norm = num_clean.replace(",", ".")
+        try:
+            num_val = accounting.q2(Decimal(num_norm))
+            if num_val.is_finite() and abs(num_val) < Decimal("1000000000000"):
+                conds.append(tx.monto_moneda_cuenta == num_val)
+                conds.append(tx.monto_usd_equivalente == num_val)
+        except Exception:
+            pass
+
+        query = query.filter(or_(*conds))
+
+    agg = query.with_entities(
+        func.count(tx.id),
+        func.coalesce(func.sum(tx.impacto_capital), 0),
+        func.coalesce(func.sum(tx.impacto_ganancia), 0),
+    ).first()
+    total = int(agg[0] or 0) if agg else 0
+    res_cap = float(accounting.q2(agg[1] or 0)) if agg else 0.0
+    res_gan = float(accounting.q2(agg[2] or 0)) if agg else 0.0
+
+    total_pages = max(1, math.ceil(total / page_size)) if total > 0 else 1
+    safe_page = min(page, total_pages)
+    offset = (safe_page - 1) * page_size
+
+    rows = (
+        query.options(
+            joinedload(tx.cuenta_origen),
+            joinedload(tx.cuenta_destino),
+        )
+        .order_by(tx.fecha.desc(), tx.id.desc())
+        .offset(offset)
+        .limit(page_size)
+        .all()
+    )
+
+    return schemas.LibroDiarioPaginadoResponse(
+        items=[_serialize_movimiento(r) for r in rows],
+        total=total,
+        page=safe_page,
+        page_size=page_size,
+        total_pages=total_pages,
+        resumen_capital_usd=res_cap,
+        resumen_ganancia_usd=res_gan,
+    )
 
 
 @app.post("/api/admin/tesoreria/movimientos", status_code=status.HTTP_201_CREATED)

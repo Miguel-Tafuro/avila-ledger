@@ -378,6 +378,16 @@ class TransaccionLibroDiarioResponse(BaseModel):
     notas: Optional[str] = None
 
 
+class LibroDiarioPaginadoResponse(BaseModel):
+    items: List[TransaccionLibroDiarioResponse]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+    resumen_capital_usd: float
+    resumen_ganancia_usd: float
+
+
 # =============================================================================
 # 6. WHATSAPP ADS, RECEIPTS & PAGO MOVIL PROFILES
 # =============================================================================
