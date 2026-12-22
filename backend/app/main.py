@@ -1,6 +1,7 @@
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+import json
 import math
 from typing import List, Optional
 
@@ -31,7 +32,7 @@ async def lifespan(_app: FastAPI):
 settings = get_settings()
 app = FastAPI(
     title="Ávila Ledger API",
-    version="1.2.0",
+    version="1.3.0",
     description="API de Tesorería Capital-First, Tasas BCV/USDT, Inventario por Sabores, Facturero WhatsApp y Fiados.",
     lifespan=lifespan,
 )
@@ -52,7 +53,7 @@ app.add_middleware(
 
 @app.get("/api/health")
 def health_check():
-    return {"status": "ok", "app": "Ávila Ledger", "version": "1.2.0", "timestamp": datetime.now(timezone.utc)}
+    return {"status": "ok", "app": "Ávila Ledger", "version": "1.3.0", "timestamp": datetime.now(timezone.utc)}
 
 
 @app.post("/api/auth/magic-link", response_model=schemas.MagicLinkResponse)
@@ -299,7 +300,19 @@ def listar_movimientos_libro_diario_paginado(
         c_dest_alias = aliased(models.CuentaFinanciera)
         det_exists = exists().where(
             models.DetalleCuentaVecino.id_cuenta_vecino == tx.id_cuenta_vecino,
-            models.DetalleCuentaVecino.descripcion_item.ilike(pattern),
+            or_(
+                models.DetalleCuentaVecino.descripcion_item.ilike(pattern),
+                exists().where(
+                    models.SaborVariante.id == models.DetalleCuentaVecino.id_sabor_variante,
+                    or_(
+                        models.SaborVariante.nombre_sabor.ilike(pattern),
+                        exists().where(
+                            models.Producto.id == models.SaborVariante.id_producto,
+                            models.Producto.nombre.ilike(pattern),
+                        ),
+                    ),
+                ),
+            ),
         )
         vecino_exists = exists().where(
             models.CuentaVecino.id == tx.id_cuenta_vecino,
@@ -391,6 +404,18 @@ def crear_movimiento_tesoreria(
     _admin: str = Depends(auth.get_current_admin),
 ):
     return accounting.registrar_movimiento_tesoreria(db, datos)
+
+
+@app.post(
+    "/api/admin/tesoreria/movimientos/{id_transaccion}/revertir",
+    response_model=schemas.RevertirMovimientoResponse,
+)
+def revertir_movimiento_tesoreria(
+    id_transaccion: int,
+    db: Session = Depends(get_db),
+    _admin: str = Depends(auth.get_current_admin),
+):
+    return accounting.revertir_movimiento_libro_diario(db, id_transaccion)
 
 
 # =============================================================================
@@ -606,7 +631,8 @@ def reponer_inventario(
     resumen_sab = ", ".join(detalle_sabores)
 
     if datos.origen == "compra_tesoreria":
-        if not datos.id_cuenta_origen or datos.monto_pagado_nativo is None:
+        partes_pago = [accounting.q2(p) for p in datos.get_partes_pago()]
+        if not datos.id_cuenta_origen or not partes_pago:
             raise HTTPException(
                 status_code=400,
                 detail="Para descontar de Tesorería indica la billetera origen y el monto pagado.",
@@ -614,13 +640,7 @@ def reponer_inventario(
         billetera = db.query(models.CuentaFinanciera).filter_by(id=datos.id_cuenta_origen).with_for_update().first()
         if not billetera or not billetera.activa:
             raise HTTPException(status_code=404, detail="Billetera origen no encontrada.")
-        monto_base = accounting.q2(datos.monto_pagado_nativo)
-        comision = (
-            accounting.q2(datos.monto_comision_nativo)
-            if datos.monto_comision_nativo is not None and Decimal(str(datos.monto_comision_nativo)) > accounting.ZERO
-            else accounting.ZERO
-        )
-        monto_total = accounting.q2(monto_base + comision)
+        monto_total = accounting.q2(sum(partes_pago))
         if Decimal(str(billetera.saldo_actual)) < monto_total:
             raise HTTPException(status_code=400, detail=f"Saldo insuficiente en {billetera.nombre}.")
 
@@ -634,8 +654,9 @@ def reponer_inventario(
         billetera.saldo_actual = accounting.q2(Decimal(str(billetera.saldo_actual)) - monto_total)
 
         sufijos = []
-        if comision > accounting.ZERO:
-            sufijos.append(f"{monto_base:.2f} + {comision:.2f} com. = {monto_total:.2f} {billetera.moneda}")
+        if len(partes_pago) > 1:
+            partes_txt = " + ".join(f"{p:.2f}" for p in partes_pago)
+            sufijos.append(f"{partes_txt} = {monto_total:.2f} {billetera.moneda}")
         if desborde_usd > accounting.ZERO:
             if datos.afecta_a == "ganancia":
                 sufijos.append(f"Gan -${abs(imp_gan):.2f} + desborde Cap -${abs(imp_cap):.2f}")
@@ -643,6 +664,15 @@ def reponer_inventario(
                 sufijos.append(f"Cap -${abs(imp_cap):.2f} + desborde Gan -${abs(imp_gan):.2f}")
         sufijo_txt = f" [{' | '.join(sufijos)}]" if sufijos else ""
         concepto = f"Compra lote +{total_unidades} {resumen_prod} ({resumen_sab}){sufijo_txt}"[:255]
+
+        meta_compra = json.dumps(
+            {
+                "items": [
+                    {"id_sabor_variante": sid, "cantidad": qty_by_sabor[sid]}
+                    for sid in sorted_ids
+                ]
+            }
+        )
 
         db.add(
             models.TransaccionLibroDiario(
@@ -657,6 +687,7 @@ def reponer_inventario(
                 concepto=concepto,
                 referencia_pago=datos.referencia_pago,
                 notas=datos.notas,
+                metadata_json=meta_compra,
             )
         )
 
@@ -713,11 +744,33 @@ def crear_vecino(
 ):
     vecino = models.Vecino(
         nombre=datos.nombre.strip(),
-        telefono=datos.telefono.strip() if datos.telefono else None,
-        casa_apto=datos.casa_apto.strip() if datos.casa_apto else None,
-        notas=datos.notas.strip() if datos.notas else None,
+        telefono=datos.telefono.strip() if datos.telefono and datos.telefono.strip() else None,
+        casa_apto=datos.casa_apto.strip() if datos.casa_apto and datos.casa_apto.strip() else None,
+        notas=datos.notas.strip() if datos.notas and datos.notas.strip() else None,
     )
     db.add(vecino)
+    db.commit()
+    db.refresh(vecino)
+    return vecino
+
+
+@app.put("/api/admin/vecinos/{id_vecino}", response_model=schemas.VecinoResponse)
+def actualizar_vecino(
+    id_vecino: int,
+    datos: schemas.VecinoUpdate,
+    db: Session = Depends(get_db),
+    _admin: str = Depends(auth.get_current_admin),
+):
+    vecino = db.query(models.Vecino).filter_by(id=id_vecino).first()
+    if not vecino or vecino.notas == accounting.EVENTUAL_VECINO_MARKER:
+        raise HTTPException(status_code=404, detail="Vecino no encontrado.")
+    for field, val in datos.model_dump(exclude_unset=True).items():
+        if field == "nombre":
+            if val is not None and val.strip():
+                vecino.nombre = val.strip()
+        else:
+            cleaned = val.strip() if isinstance(val, str) else val
+            setattr(vecino, field, cleaned if cleaned else None)
     db.commit()
     db.refresh(vecino)
     return vecino
@@ -732,6 +785,26 @@ def _serialize_cuenta_vecino(cuenta: models.CuentaVecino, tasa_usd: Decimal) -> 
         cuenta.etiqueta_cliente
         or (cuenta.vecino.nombre if cuenta.vecino else f"Vecino #{cuenta.id_vecino}")
     )
+
+    detalles_resp = []
+    for d in cuenta.detalles:
+        if d.id_sabor_variante is not None and d.sabor_variante and d.sabor_variante.producto:
+            desc_compacta = accounting.format_compact_item_label(d.sabor_variante.producto, d.sabor_variante)
+        else:
+            desc_compacta = d.descripcion_item
+        detalles_resp.append(
+            schemas.DetalleCuentaVecinoResponse(
+                id=d.id,
+                id_sabor_variante=d.id_sabor_variante,
+                descripcion_item=desc_compacta,
+                cantidad=d.cantidad,
+                costo_unitario_usd=float(d.costo_unitario_usd),
+                precio_unitario_usd=float(d.precio_unitario_usd),
+                subtotal_usd=float(d.subtotal_usd),
+                fecha_consumo=d.fecha_consumo,
+            )
+        )
+
     return schemas.CuentaVecinoResponse(
         id=cuenta.id,
         id_vecino=cuenta.id_vecino,
@@ -748,19 +821,7 @@ def _serialize_cuenta_vecino(cuenta: models.CuentaVecino, tasa_usd: Decimal) -> 
         tasa_usd_bcv_hoy=float(tasa_usd),
         abierta_en=cuenta.abierta_en,
         cerrada_en=cuenta.cerrada_en,
-        detalles=[
-            schemas.DetalleCuentaVecinoResponse(
-                id=d.id,
-                id_sabor_variante=d.id_sabor_variante,
-                descripcion_item=d.descripcion_item,
-                cantidad=d.cantidad,
-                costo_unitario_usd=float(d.costo_unitario_usd),
-                precio_unitario_usd=float(d.precio_unitario_usd),
-                subtotal_usd=float(d.subtotal_usd),
-                fecha_consumo=d.fecha_consumo,
-            )
-            for d in cuenta.detalles
-        ],
+        detalles=detalles_resp,
     )
 
 
@@ -775,7 +836,9 @@ def listar_fiados(
 
     q = db.query(models.CuentaVecino).options(
         joinedload(models.CuentaVecino.vecino),
-        joinedload(models.CuentaVecino.detalles),
+        joinedload(models.CuentaVecino.detalles)
+        .joinedload(models.DetalleCuentaVecino.sabor_variante)
+        .joinedload(models.SaborVariante.producto),
     )
     if estado != "todas":
         q = q.filter(models.CuentaVecino.estado == estado)
@@ -792,7 +855,12 @@ def agregar_pedido_fiado(
     cuenta = accounting.agregar_a_fiado_vecino(db, datos)
     cuenta = (
         db.query(models.CuentaVecino)
-        .options(joinedload(models.CuentaVecino.vecino), joinedload(models.CuentaVecino.detalles))
+        .options(
+            joinedload(models.CuentaVecino.vecino),
+            joinedload(models.CuentaVecino.detalles)
+            .joinedload(models.DetalleCuentaVecino.sabor_variante)
+            .joinedload(models.SaborVariante.producto),
+        )
         .filter_by(id=cuenta.id)
         .first()
     )
@@ -810,6 +878,15 @@ def pagar_fiado(
     return accounting.pagar_cuenta_vecino(db, id_cuenta_vecino, datos)
 
 
+@app.delete("/api/admin/fiados/{id_cuenta_vecino}/anular")
+def anular_fiado_abierto(
+    id_cuenta_vecino: int,
+    db: Session = Depends(get_db),
+    _admin: str = Depends(auth.get_current_admin),
+):
+    return accounting.anular_cuenta_vecino_abierta(db, id_cuenta_vecino)
+
+
 @app.get("/api/admin/fiados/{id_cuenta_vecino}/factura", response_model=schemas.ReciboWhatsAppResponse)
 def obtener_factura_fiado(
     id_cuenta_vecino: int,
@@ -819,7 +896,12 @@ def obtener_factura_fiado(
 ):
     cuenta = (
         db.query(models.CuentaVecino)
-        .options(joinedload(models.CuentaVecino.vecino), joinedload(models.CuentaVecino.detalles))
+        .options(
+            joinedload(models.CuentaVecino.vecino),
+            joinedload(models.CuentaVecino.detalles)
+            .joinedload(models.DetalleCuentaVecino.sabor_variante)
+            .joinedload(models.SaborVariante.producto),
+        )
         .filter_by(id=id_cuenta_vecino)
         .first()
     )

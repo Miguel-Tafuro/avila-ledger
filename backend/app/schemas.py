@@ -144,9 +144,30 @@ class ReponerStockRequest(BaseModel):
     id_cuenta_origen: Optional[int] = None
     monto_pagado_nativo: Optional[Decimal] = Field(default=None, gt=0)
     monto_comision_nativo: Optional[Decimal] = Field(default=None, ge=0)
+    partes_monto: Optional[List[Decimal]] = None
     afecta_a: str = Field(default="capital", pattern="^(capital|ganancia)$")
     referencia_pago: Optional[str] = None
     notas: Optional[str] = None
+
+    @field_validator("partes_monto")
+    @classmethod
+    def validate_partes_reponer(cls, value: Optional[List[Decimal]]) -> Optional[List[Decimal]]:
+        if value is not None:
+            if len(value) == 0:
+                raise ValueError("Agrega al menos una parte de monto.")
+            if any(Decimal(str(v)) <= 0 for v in value):
+                raise ValueError("Cada parte del monto debe ser mayor a cero.")
+        return value
+
+    def get_partes_pago(self) -> List[Decimal]:
+        if self.partes_monto:
+            return [Decimal(str(p)) for p in self.partes_monto]
+        partes: List[Decimal] = []
+        if self.monto_pagado_nativo is not None:
+            partes.append(Decimal(str(self.monto_pagado_nativo)))
+        if self.monto_comision_nativo is not None and Decimal(str(self.monto_comision_nativo)) > 0:
+            partes.append(Decimal(str(self.monto_comision_nativo)))
+        return partes
 
 
 class ConsumoPropioRequest(BaseModel):
@@ -170,6 +191,13 @@ class ConsumoPropioResponse(BaseModel):
 
 class VecinoCreate(BaseModel):
     nombre: str = Field(..., min_length=2, max_length=120)
+    telefono: Optional[str] = Field(default=None, max_length=30)
+    casa_apto: Optional[str] = Field(default=None, max_length=80)
+    notas: Optional[str] = None
+
+
+class VecinoUpdate(BaseModel):
+    nombre: Optional[str] = Field(default=None, min_length=2, max_length=120)
     telefono: Optional[str] = Field(default=None, max_length=30)
     casa_apto: Optional[str] = Field(default=None, max_length=80)
     notas: Optional[str] = None
@@ -310,13 +338,47 @@ class MovimientoTesoreriaCreate(BaseModel):
     )
     id_cuenta_origen: Optional[int] = None
     id_cuenta_destino: Optional[int] = None
-    monto: Decimal = Field(..., gt=0)
+    monto: Optional[Decimal] = Field(default=None, gt=0)
     monto_comision: Optional[Decimal] = Field(default=None, ge=0)
+    partes_monto: Optional[List[Decimal]] = None
     monto_destino: Optional[Decimal] = Field(default=None, gt=0)
     afecta_a: str = Field(default="capital", pattern="^(capital|ganancia)$")
     concepto: str = Field(..., min_length=2, max_length=255)
     referencia_pago: Optional[str] = Field(default=None, max_length=100)
     notas: Optional[str] = None
+
+    @field_validator("partes_monto")
+    @classmethod
+    def validate_partes_mov(cls, value: Optional[List[Decimal]]) -> Optional[List[Decimal]]:
+        if value is not None:
+            if len(value) == 0:
+                raise ValueError("Agrega al menos una parte de monto.")
+            if any(Decimal(str(v)) <= 0 for v in value):
+                raise ValueError("Cada parte del monto debe ser mayor a cero.")
+        return value
+
+    @model_validator(mode="after")
+    def validate_monto_o_partes(self):
+        if self.partes_monto and len(self.partes_monto) > 0:
+            return self
+        if self.monto is not None:
+            return self
+        raise ValueError("Debes indicar un monto o al menos una parte de monto.")
+
+    def get_partes_monto(self) -> List[Decimal]:
+        if self.partes_monto:
+            return [Decimal(str(p)) for p in self.partes_monto]
+        partes: List[Decimal] = [Decimal(str(self.monto))]
+        if self.monto_comision is not None and Decimal(str(self.monto_comision)) > 0:
+            partes.append(Decimal(str(self.monto_comision)))
+        return partes
+
+
+class RevertirMovimientoResponse(BaseModel):
+    message: str
+    transacciones_eliminadas: int
+    stock_ajustado: bool = False
+    cuenta_vecino_reabierta: bool = False
 
 
 class TransaccionLibroDiarioResponse(BaseModel):

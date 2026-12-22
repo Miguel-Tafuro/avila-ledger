@@ -1,3 +1,4 @@
+from datetime import timezone
 from decimal import Decimal
 from typing import List, Optional, Tuple
 
@@ -9,8 +10,32 @@ from ..models import (
     MetodoPagoMovil,
     Producto,
 )
-from .accounting import EVENTUAL_VECINO_MARKER, q2
-from .rates import get_latest_rate
+from .accounting import EVENTUAL_VECINO_MARKER, format_compact_item_label, q2
+from .rates import CARACAS_TZ, get_latest_rate
+
+MESES_ABREV_ES = {
+    1: "ENE",
+    2: "FEB",
+    3: "MAR",
+    4: "ABR",
+    5: "MAY",
+    6: "JUN",
+    7: "JUL",
+    8: "AGO",
+    9: "SEP",
+    10: "OCT",
+    11: "NOV",
+    12: "DIC",
+}
+
+
+def format_fecha_corta_ve(dt) -> str:
+    if not dt:
+        return ""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    dt_ve = dt.astimezone(CARACAS_TZ)
+    return f"{dt_ve.day:02d} {MESES_ABREV_ES[dt_ve.month]}"
 
 
 def format_price_ve(amount: Decimal | float) -> str:
@@ -87,11 +112,11 @@ def generar_publicidad_whatsapp(db: Session) -> Tuple[str, int, int]:
 def _bloque_pago_movil(pago_movil: Optional[MetodoPagoMovil]) -> List[str]:
     if not pago_movil:
         return [
-            "💳 *Datos Pago Móvil:*",
+            "💳 *Datos de Pago Móvil:*",
             "Consulta los datos de pago vigentes por este chat.",
         ]
     return [
-        f"💳 *Pago Móvil ({pago_movil.alias}):*",
+        "💳 *Datos de Pago Móvil:*",
         f"• Banco: {pago_movil.banco}",
         f"• Cédula: {pago_movil.cedula_rif}",
         f"• Teléfono: {pago_movil.telefono}",
@@ -144,14 +169,18 @@ def generar_recibo_fiado_whatsapp(
             "📦 *Consumos acumulados:*",
         ]
     for det in cuenta_vecino.detalles:
-        fecha_str = det.fecha_consumo.strftime("%d/%m") if det.fecha_consumo else ""
+        fecha_str = format_fecha_corta_ve(det.fecha_consumo)
         if det.id_sabor_variante is None:
             lines.append(
                 f"• [{fecha_str}] {det.descripcion_item} — {format_price_ve(det.subtotal_usd)}"
             )
         else:
+            if det.sabor_variante and det.sabor_variante.producto:
+                desc = format_compact_item_label(det.sabor_variante.producto, det.sabor_variante)
+            else:
+                desc = det.descripcion_item
             lines.append(
-                f"• [{fecha_str}] {det.cantidad}x {det.descripcion_item} — {format_price_ve(det.subtotal_usd)}"
+                f"• [{fecha_str}] {det.cantidad}x {desc} — {format_price_ve(det.subtotal_usd)}"
             )
 
     if Decimal(str(cuenta_vecino.subtotal_usd)) > saldo_usd:

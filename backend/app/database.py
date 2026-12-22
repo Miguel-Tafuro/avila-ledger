@@ -33,6 +33,12 @@ def ensure_schema_migrations(db_engine=engine) -> None:
             with db_engine.begin() as conn:
                 conn.execute(text("ALTER TABLE detalle_cuenta_vecino ALTER COLUMN id_sabor_variante DROP NOT NULL"))
 
+    if "transaccion_libro_diario" in table_names:
+        tx_cols = {col["name"] for col in inspector.get_columns("transaccion_libro_diario")}
+        if "metadata_json" not in tx_cols:
+            with db_engine.begin() as conn:
+                conn.execute(text("ALTER TABLE transaccion_libro_diario ADD COLUMN metadata_json TEXT"))
+
 
 def get_db():
     """Inyecta una sesión SQLAlchemy por petición y garantiza su cierre."""

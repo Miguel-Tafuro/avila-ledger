@@ -1,6 +1,8 @@
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
+import json
 from typing import List, Tuple
+import uuid
 
 from fastapi import HTTPException
 from sqlalchemy import func
@@ -71,11 +73,26 @@ def compute_capital_first_split(
     return q2(impacto_capital), q2(impacto_ganancia)
 
 
+def format_compact_item_label(prod: models.Producto, sabor: models.SaborVariante) -> str:
+    """
+    Etiqueta compacta sin repetir nombres largos de presentación:
+    - Línea única: '🍰 Torta helada'
+    - Multi-sabor: '🍦 🍓 Fresa rellena...' (sin duplicar si comparten emoji, ej. '🥤 Chinoto')
+    """
+    prod_em = (prod.emoji or "").strip()
+    sab_em = (sabor.emoji or "").strip()
+    if prod.formato_linea_unica:
+        return f"{prod_em} {prod.nombre}".strip()
+    if sab_em and sab_em != prod_em:
+        return f"{prod_em} {sab_em} {sabor.nombre_sabor}".strip()
+    return f"{prod_em or sab_em} {sabor.nombre_sabor}".strip()
+
+
 def _consume_inventory_items(
     db: Session,
     items: List[schemas.CarritoItemInput],
 ) -> Tuple[List[dict], Decimal, Decimal]:
-    """Valida y descuenta stock físico inmediato para ventas de contado o fiados."""
+    """Valida y descuenta stock físico inmediato para facturas o consumo propio."""
     resolved = []
     subtotal_usd = ZERO
     costo_total_usd = ZERO
@@ -106,15 +123,11 @@ def _consume_inventory_items(
         subtotal_usd += linea_sub
         costo_total_usd += linea_costo
 
-        etiqueta = (
-            f"{prod.emoji} {prod.nombre}"
-            if prod.formato_linea_unica
-            else f"{prod.emoji} {prod.nombre} ({sabor.emoji} {sabor.nombre_sabor})"
-        )
+        etiqueta = format_compact_item_label(prod, sabor)
         resolved.append(
             {
                 "id_sabor_variante": sabor.id,
-                "descripcion": etiqueta.strip(),
+                "descripcion": etiqueta,
                 "cantidad": item.cantidad,
                 "costo_unitario_usd": costo_unit,
                 "precio_unitario_usd": precio_unit,
@@ -239,6 +252,10 @@ def registrar_consumo_propio(
     imp_cap = costo_total_usd
     imp_gan = ZERO if costo_total_usd == ZERO else -costo_total_usd
 
+    meta_consumo = json.dumps(
+        {"items": [{"id_sabor_variante": it["id_sabor_variante"], "cantidad": it["cantidad"]} for it in resolved_items]}
+    )
+
     asiento = models.TransaccionLibroDiario(
         tipo_movimiento="consumo_propio",
         moneda_operacion="USD",
@@ -249,6 +266,7 @@ def registrar_consumo_propio(
         impacto_ganancia=imp_gan,
         concepto=concepto,
         notas=motivo_clean,
+        metadata_json=meta_consumo,
     )
     db.add(asiento)
     db.commit()
@@ -350,6 +368,8 @@ def pagar_cuenta_vecino(
 
     capital_restante_a_asignar = imp_cap_total
     pagos_resp: List[schemas.PagoLineaResponse] = []
+    grupo_pago_id = uuid.uuid4().hex
+    meta_pago = json.dumps({"grupo_pago_id": grupo_pago_id})
 
     for idx, item in enumerate(lineas_calc, start=1):
         billetera = item["billetera"]
@@ -382,6 +402,7 @@ def pagar_cuenta_vecino(
                 concepto=concepto,
                 referencia_pago=item["referencia_pago"],
                 notas=datos.notas,
+                metadata_json=meta_pago,
             )
         )
 
@@ -473,18 +494,24 @@ def calcular_impacto_salida_con_desborde(
 def registrar_movimiento_tesoreria(db: Session, datos: schemas.MovimientoTesoreriaCreate) -> dict:
     tasa = get_latest_rate(db)
     tasa_usd = Decimal(str(tasa.tasa_usd_bcv))
-    monto = q2(datos.monto)
+    partes = [q2(p) for p in datos.get_partes_monto()]
+    monto_total = q2(sum(partes))
+    partes_str = (
+        f"{' + '.join(f'{p:.2f}' for p in partes)} = {monto_total:.2f}"
+        if len(partes) > 1
+        else None
+    )
 
     if datos.tipo_movimiento in ("reinversion_ganancia", "capital_a_ganancia"):
         es_reinv = datos.tipo_movimiento == "reinversion_ganancia"
-        imp_cap = monto if es_reinv else -monto
-        imp_gan = -monto if es_reinv else monto
+        imp_cap = monto_total if es_reinv else -monto_total
+        imp_gan = -monto_total if es_reinv else monto_total
         asiento = models.TransaccionLibroDiario(
             tipo_movimiento=datos.tipo_movimiento,
             moneda_operacion="USD",
-            monto_moneda_cuenta=monto,
+            monto_moneda_cuenta=monto_total,
             tasa_bcv_aplicada=tasa_usd,
-            monto_usd_equivalente=monto,
+            monto_usd_equivalente=monto_total,
             impacto_capital=imp_cap,
             impacto_ganancia=imp_gan,
             concepto=datos.concepto,
@@ -495,9 +522,9 @@ def registrar_movimiento_tesoreria(db: Session, datos: schemas.MovimientoTesorer
         db.commit()
         db.refresh(asiento)
         msg = (
-            f"Reinversión de ${monto:.2f} (Ganancia → Capital) registrada."
+            f"Reinversión de ${monto_total:.2f} (Ganancia → Capital) registrada."
             if es_reinv
-            else f"Reclasificación de ${monto:.2f} (Capital → Ganancia) registrada."
+            else f"Reclasificación de ${monto_total:.2f} (Capital → Ganancia) registrada."
         )
         return {"message": msg, "id_transaccion": asiento.id}
 
@@ -507,13 +534,6 @@ def registrar_movimiento_tesoreria(db: Session, datos: schemas.MovimientoTesorer
         cuenta = db.query(models.CuentaFinanciera).filter_by(id=datos.id_cuenta_origen).with_for_update().first()
         if not cuenta or not cuenta.activa:
             raise HTTPException(status_code=404, detail="Billetera origen no encontrada.")
-
-        comision = (
-            q2(datos.monto_comision)
-            if datos.monto_comision is not None and Decimal(str(datos.monto_comision)) > ZERO
-            else ZERO
-        )
-        monto_total = q2(monto + comision)
 
         if Decimal(str(cuenta.saldo_actual)) < monto_total:
             raise HTTPException(status_code=400, detail=f"Saldo insuficiente en {cuenta.nombre}.")
@@ -533,8 +553,8 @@ def registrar_movimiento_tesoreria(db: Session, datos: schemas.MovimientoTesorer
         cuenta.saldo_actual = q2(Decimal(str(cuenta.saldo_actual)) - monto_total)
 
         sufijos = []
-        if comision > ZERO:
-            sufijos.append(f"{monto:.2f} + {comision:.2f} com. = {monto_total:.2f} {cuenta.moneda}")
+        if partes_str:
+            sufijos.append(f"{partes_str} {cuenta.moneda}")
         if desborde_usd > ZERO:
             if origen_pref == "ganancia":
                 sufijos.append(f"Gan -${abs(imp_gan):.2f} + desborde Cap -${abs(imp_cap):.2f}")
@@ -569,8 +589,8 @@ def registrar_movimiento_tesoreria(db: Session, datos: schemas.MovimientoTesorer
                 f"Retiro registrado con desborde automático: "
                 f"Gan -${abs(imp_gan):.2f} y Cap -${abs(imp_cap):.2f}."
             )
-        elif comision > ZERO:
-            msg_out = f"Operación registrada ({monto:.2f} + {comision:.2f} com. = {monto_total:.2f} {cuenta.moneda})."
+        elif partes_str:
+            msg_out = f"Operación registrada ({partes_str} {cuenta.moneda})."
         else:
             msg_out = "Operación registrada en el Libro Diario."
 
@@ -590,20 +610,25 @@ def registrar_movimiento_tesoreria(db: Session, datos: schemas.MovimientoTesorer
         if not cuenta or not cuenta.activa:
             raise HTTPException(status_code=404, detail="Billetera destino no encontrada.")
 
-        cuenta.saldo_actual = q2(Decimal(str(cuenta.saldo_actual)) + monto)
-        usd_eq = native_to_usd(monto, cuenta.moneda, tasa_usd)
+        cuenta.saldo_actual = q2(Decimal(str(cuenta.saldo_actual)) + monto_total)
+        usd_eq = native_to_usd(monto_total, cuenta.moneda, tasa_usd)
         es_cap = datos.tipo_movimiento == "inyeccion_capital"
+        concepto_final = (
+            f"{datos.concepto} ({partes_str} {cuenta.moneda})"[:255]
+            if partes_str
+            else datos.concepto
+        )
 
         asiento = models.TransaccionLibroDiario(
             tipo_movimiento=datos.tipo_movimiento,
             id_cuenta_destino=cuenta.id,
             moneda_operacion=cuenta.moneda,
-            monto_moneda_cuenta=monto,
+            monto_moneda_cuenta=monto_total,
             tasa_bcv_aplicada=tasa_usd,
             monto_usd_equivalente=usd_eq,
             impacto_capital=usd_eq if es_cap else ZERO,
             impacto_ganancia=ZERO if es_cap else usd_eq,
-            concepto=datos.concepto,
+            concepto=concepto_final,
             referencia_pago=datos.referencia_pago,
             notas=datos.notas,
         )
@@ -611,7 +636,11 @@ def registrar_movimiento_tesoreria(db: Session, datos: schemas.MovimientoTesorer
         db.commit()
         db.refresh(asiento)
         destino_txt = "capital" if es_cap else "ganancia"
-        return {"message": f"Ingreso a {destino_txt} (+${usd_eq:.2f}) registrado.", "id_transaccion": asiento.id}
+        return {
+            "message": f"Ingreso a {destino_txt} (+${usd_eq:.2f}) registrado.",
+            "id_transaccion": asiento.id,
+            "monto_total_moneda_cuenta": float(monto_total),
+        }
 
     if datos.tipo_movimiento == "transferencia_cuentas":
         if not datos.id_cuenta_origen or not datos.id_cuenta_destino:
@@ -631,38 +660,41 @@ def registrar_movimiento_tesoreria(db: Session, datos: schemas.MovimientoTesorer
         c_dest = cuentas_map.get(datos.id_cuenta_destino)
         if not c_orig or not c_dest:
             raise HTTPException(status_code=404, detail="Billetera no encontrada.")
-        if Decimal(str(c_orig.saldo_actual)) < monto:
+        if Decimal(str(c_orig.saldo_actual)) < monto_total:
             raise HTTPException(status_code=400, detail=f"Saldo insuficiente en {c_orig.nombre}.")
 
         if datos.monto_destino is not None:
             monto_dest = q2(datos.monto_destino)
         elif c_orig.moneda == c_dest.moneda:
-            monto_dest = monto
+            monto_dest = monto_total
         elif c_orig.moneda == "VES" and c_dest.moneda == "USD":
-            monto_dest = native_to_usd(monto, "VES", tasa_usd)
+            monto_dest = native_to_usd(monto_total, "VES", tasa_usd)
         else:
-            monto_dest = q2(monto * tasa_usd)
+            monto_dest = q2(monto_total * tasa_usd)
 
-        c_orig.saldo_actual = q2(Decimal(str(c_orig.saldo_actual)) - monto)
+        c_orig.saldo_actual = q2(Decimal(str(c_orig.saldo_actual)) - monto_total)
         c_dest.saldo_actual = q2(Decimal(str(c_dest.saldo_actual)) + monto_dest)
 
-        usd_salida = native_to_usd(monto, c_orig.moneda, tasa_usd)
+        usd_salida = native_to_usd(monto_total, c_orig.moneda, tasa_usd)
         usd_entrada = native_to_usd(monto_dest, c_dest.moneda, tasa_usd)
         diff_usd = q2(usd_entrada - usd_salida)
+
+        meta_tr = json.dumps({"monto_origen": str(monto_total), "monto_destino": str(monto_dest)})
 
         asiento = models.TransaccionLibroDiario(
             tipo_movimiento="transferencia_cuentas",
             id_cuenta_origen=c_orig.id,
             id_cuenta_destino=c_dest.id,
             moneda_operacion=c_orig.moneda,
-            monto_moneda_cuenta=monto,
+            monto_moneda_cuenta=monto_total,
             tasa_bcv_aplicada=tasa_usd,
             monto_usd_equivalente=usd_entrada,
             impacto_capital=diff_usd if abs(diff_usd) >= Decimal("0.01") else ZERO,
             impacto_ganancia=ZERO,
-            concepto=f"{datos.concepto} ({c_orig.nombre} → {c_dest.nombre}: {monto:.2f} {c_orig.moneda} → {monto_dest:.2f} {c_dest.moneda})",
+            concepto=f"{datos.concepto} ({c_orig.nombre} → {c_dest.nombre}: {monto_total:.2f} {c_orig.moneda} → {monto_dest:.2f} {c_dest.moneda})",
             referencia_pago=datos.referencia_pago,
             notas=datos.notas,
+            metadata_json=meta_tr,
         )
         db.add(asiento)
         db.commit()
@@ -670,6 +702,332 @@ def registrar_movimiento_tesoreria(db: Session, datos: schemas.MovimientoTesorer
         return {"message": "Transferencia entre billeteras registrada.", "id_transaccion": asiento.id}
 
     raise HTTPException(status_code=400, detail="Tipo de movimiento inválido.")
+
+
+def _parse_metadata(raw: str | None) -> dict:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def revertir_movimiento_libro_diario(
+    db: Session,
+    id_transaccion: int,
+) -> schemas.RevertirMovimientoResponse:
+    """
+    Revierte (rollback atómico) un asiento del Libro Diario restaurando billeteras,
+    impactos de Capital/Ganancia, stock de inventario (en compras de lote o regalos)
+    y reabriendo la factura/fiado cuando se revierte un cobro (simple o mixto).
+    """
+    tx = (
+        db.query(models.TransaccionLibroDiario)
+        .filter_by(id=id_transaccion)
+        .with_for_update()
+        .first()
+    )
+    if not tx:
+        raise HTTPException(status_code=404, detail="Movimiento no encontrado en el Libro Diario.")
+
+    meta = _parse_metadata(tx.metadata_json)
+    tipo = tx.tipo_movimiento
+    stock_ajustado = False
+    cuenta_reabierta = False
+
+    if tipo == "pago_fiado":
+        grupo_id = meta.get("grupo_pago_id")
+        if grupo_id and tx.id_cuenta_vecino:
+            candidatos = (
+                db.query(models.TransaccionLibroDiario)
+                .filter_by(id_cuenta_vecino=tx.id_cuenta_vecino, tipo_movimiento="pago_fiado")
+                .order_by(models.TransaccionLibroDiario.id.asc())
+                .with_for_update()
+                .all()
+            )
+            tx_grupo = [t for t in candidatos if _parse_metadata(t.metadata_json).get("grupo_pago_id") == grupo_id]
+            if not tx_grupo:
+                tx_grupo = [tx]
+        else:
+            tx_grupo = [tx]
+
+        debito_por_wallet: dict[int, Decimal] = {}
+        for t in tx_grupo:
+            if t.id_cuenta_destino:
+                debito_por_wallet[t.id_cuenta_destino] = q2(
+                    debito_por_wallet.get(t.id_cuenta_destino, ZERO) + q2(t.monto_moneda_cuenta)
+                )
+
+        if debito_por_wallet:
+            w_ids = sorted(debito_por_wallet.keys())
+            wallets = (
+                db.query(models.CuentaFinanciera)
+                .filter(models.CuentaFinanciera.id.in_(w_ids))
+                .order_by(models.CuentaFinanciera.id.asc())
+                .with_for_update()
+                .all()
+            )
+            w_map = {w.id: w for w in wallets}
+            for wid, debit in debito_por_wallet.items():
+                w = w_map.get(wid)
+                if not w:
+                    raise HTTPException(status_code=404, detail=f"Billetera #{wid} no encontrada.")
+                if q2(w.saldo_actual) < debit:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Saldo insuficiente en {w.nombre} para revertir este cobro.",
+                    )
+            for wid, debit in debito_por_wallet.items():
+                w_map[wid].saldo_actual = q2(Decimal(str(w_map[wid].saldo_actual)) - debit)
+
+        ids_a_borrar = {t.id for t in tx_grupo}
+
+        if tx.id_cuenta_vecino:
+            cuenta = (
+                db.query(models.CuentaVecino)
+                .filter_by(id=tx.id_cuenta_vecino)
+                .with_for_update()
+                .first()
+            )
+            if cuenta:
+                otros_pagos = (
+                    db.query(models.TransaccionLibroDiario)
+                    .filter(
+                        models.TransaccionLibroDiario.id_cuenta_vecino == cuenta.id,
+                        models.TransaccionLibroDiario.tipo_movimiento == "pago_fiado",
+                        ~models.TransaccionLibroDiario.id.in_(ids_a_borrar),
+                    )
+                    .all()
+                )
+                cap_restante = q2(sum(q2(p.impacto_capital) for p in otros_pagos))
+                ing_restante = q2(sum(q2(p.monto_usd_equivalente) for p in otros_pagos))
+                cuenta.capital_recuperado_usd = min(q2(cuenta.costo_total_usd), max(ZERO, cap_restante))
+                nuevo_saldo = max(ZERO, q2(q2(cuenta.subtotal_usd) - ing_restante))
+                cuenta.saldo_pendiente_usd = nuevo_saldo
+                if nuevo_saldo > Decimal("0.01"):
+                    cuenta.estado = "abierta"
+                    cuenta.cerrada_en = None
+                    cuenta_reabierta = True
+
+        for t in tx_grupo:
+            db.delete(t)
+        db.commit()
+
+        msg = (
+            f"Cobro revertido ({len(tx_grupo)} asiento(s)); dinero descontado y factura reabierta en Por Cobrar."
+            if cuenta_reabierta
+            else f"Cobro revertido ({len(tx_grupo)} asiento(s))."
+        )
+        return schemas.RevertirMovimientoResponse(
+            message=msg,
+            transacciones_eliminadas=len(tx_grupo),
+            stock_ajustado=False,
+            cuenta_vecino_reabierta=cuenta_reabierta,
+        )
+
+    if tipo == "compra_inventario":
+        items_meta = meta.get("items") or []
+        if items_meta:
+            qty_map: dict[int, int] = {}
+            for it in items_meta:
+                sid = int(it["id_sabor_variante"])
+                qty_map[sid] = qty_map.get(sid, 0) + int(it["cantidad"])
+            sabores = (
+                db.query(models.SaborVariante)
+                .filter(models.SaborVariante.id.in_(sorted(qty_map.keys())))
+                .order_by(models.SaborVariante.id.asc())
+                .with_for_update()
+                .all()
+            )
+            s_map = {s.id: s for s in sabores}
+            for sid, qty in qty_map.items():
+                sab = s_map.get(sid)
+                if sab and sab.stock_actual < qty:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"No se puede revertir esta compra porque ya se descontaron unidades de "
+                            f"'{sab.nombre_sabor}' (stock actual: {sab.stock_actual}, lote: {qty})."
+                        ),
+                    )
+            for sid, qty in qty_map.items():
+                if sid in s_map:
+                    s_map[sid].stock_actual -= qty
+                    stock_ajustado = True
+
+        if tx.id_cuenta_origen:
+            w = db.query(models.CuentaFinanciera).filter_by(id=tx.id_cuenta_origen).with_for_update().first()
+            if w:
+                w.saldo_actual = q2(Decimal(str(w.saldo_actual)) + q2(tx.monto_moneda_cuenta))
+
+        db.delete(tx)
+        db.commit()
+        msg = (
+            "Compra de lote revertida: dinero devuelto a la billetera y stock descontado."
+            if stock_ajustado
+            else "Compra revertida en Tesorería (movimiento antiguo sin detalle de stock: ajusta conteo si hace falta)."
+        )
+        return schemas.RevertirMovimientoResponse(
+            message=msg,
+            transacciones_eliminadas=1,
+            stock_ajustado=stock_ajustado,
+            cuenta_vecino_reabierta=False,
+        )
+
+    if tipo == "consumo_propio":
+        items_meta = meta.get("items") or []
+        if items_meta:
+            qty_map = {}
+            for it in items_meta:
+                sid = int(it["id_sabor_variante"])
+                qty_map[sid] = qty_map.get(sid, 0) + int(it["cantidad"])
+            sabores = (
+                db.query(models.SaborVariante)
+                .filter(models.SaborVariante.id.in_(sorted(qty_map.keys())))
+                .order_by(models.SaborVariante.id.asc())
+                .with_for_update()
+                .all()
+            )
+            for sab in sabores:
+                sab.stock_actual += qty_map[sab.id]
+                stock_ajustado = True
+
+        db.delete(tx)
+        db.commit()
+        return schemas.RevertirMovimientoResponse(
+            message="Regalo / consumo propio revertido: stock y Ganancia/Capital restaurados.",
+            transacciones_eliminadas=1,
+            stock_ajustado=stock_ajustado,
+            cuenta_vecino_reabierta=False,
+        )
+
+    if tipo in ("inyeccion_capital", "inyeccion_ganancia"):
+        if tx.id_cuenta_destino:
+            w = db.query(models.CuentaFinanciera).filter_by(id=tx.id_cuenta_destino).with_for_update().first()
+            if w:
+                monto_rev = q2(tx.monto_moneda_cuenta)
+                if q2(w.saldo_actual) < monto_rev:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Saldo insuficiente en {w.nombre} para revertir este ingreso.",
+                    )
+                w.saldo_actual = q2(Decimal(str(w.saldo_actual)) - monto_rev)
+        db.delete(tx)
+        db.commit()
+        return schemas.RevertirMovimientoResponse(
+            message="Ingreso revertido: saldo de billetera y Capital/Ganancia restaurados.",
+            transacciones_eliminadas=1,
+        )
+
+    if tipo in ("retiro_capital", "retiro_ganancia", "gasto_operativo"):
+        if tx.id_cuenta_origen:
+            w = db.query(models.CuentaFinanciera).filter_by(id=tx.id_cuenta_origen).with_for_update().first()
+            if w:
+                w.saldo_actual = q2(Decimal(str(w.saldo_actual)) + q2(tx.monto_moneda_cuenta))
+        db.delete(tx)
+        db.commit()
+        return schemas.RevertirMovimientoResponse(
+            message="Salida revertida: dinero devuelto a la billetera y Capital/Ganancia restaurados.",
+            transacciones_eliminadas=1,
+        )
+
+    if tipo in ("reinversion_ganancia", "capital_a_ganancia"):
+        db.delete(tx)
+        db.commit()
+        return schemas.RevertirMovimientoResponse(
+            message="Reclasificación revertida (Capital y Ganancia restaurados).",
+            transacciones_eliminadas=1,
+        )
+
+    if tipo == "transferencia_cuentas":
+        if tx.id_cuenta_origen and tx.id_cuenta_destino:
+            wallets = (
+                db.query(models.CuentaFinanciera)
+                .filter(models.CuentaFinanciera.id.in_(sorted([tx.id_cuenta_origen, tx.id_cuenta_destino])))
+                .order_by(models.CuentaFinanciera.id.asc())
+                .with_for_update()
+                .all()
+            )
+            w_map = {w.id: w for w in wallets}
+            c_orig = w_map.get(tx.id_cuenta_origen)
+            c_dest = w_map.get(tx.id_cuenta_destino)
+            if c_orig and c_dest:
+                monto_orig = q2(meta["monto_origen"]) if "monto_origen" in meta else q2(tx.monto_moneda_cuenta)
+                if "monto_destino" in meta:
+                    monto_dest = q2(meta["monto_destino"])
+                elif c_orig.moneda == c_dest.moneda:
+                    monto_dest = monto_orig
+                elif c_dest.moneda == "VES":
+                    monto_dest = q2(q2(tx.monto_usd_equivalente) * Decimal(str(tx.tasa_bcv_aplicada)))
+                else:
+                    monto_dest = q2(tx.monto_usd_equivalente)
+
+                if q2(c_dest.saldo_actual) < monto_dest:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Saldo insuficiente en {c_dest.nombre} para revertir esta transferencia.",
+                    )
+                c_dest.saldo_actual = q2(Decimal(str(c_dest.saldo_actual)) - monto_dest)
+                c_orig.saldo_actual = q2(Decimal(str(c_orig.saldo_actual)) + monto_orig)
+        db.delete(tx)
+        db.commit()
+        return schemas.RevertirMovimientoResponse(
+            message="Transferencia revertida entre billeteras.",
+            transacciones_eliminadas=1,
+        )
+
+    raise HTTPException(status_code=400, detail=f"No se soporta revertir el tipo '{tipo}'.")
+
+
+def anular_cuenta_vecino_abierta(db: Session, id_cuenta_vecino: int) -> dict:
+    """Anula una factura/cuenta abierta SIN abonos previos, restaurando el stock descontado."""
+    cuenta = (
+        db.query(models.CuentaVecino)
+        .options(joinedload(models.CuentaVecino.detalles))
+        .filter_by(id=id_cuenta_vecino)
+        .with_for_update(of=models.CuentaVecino)
+        .first()
+    )
+    if not cuenta:
+        raise HTTPException(status_code=404, detail="Cuenta no encontrada.")
+    if cuenta.estado != "abierta":
+        raise HTTPException(
+            status_code=400,
+            detail="Solo se pueden anular cuentas abiertas. Si ya fue pagada, revierte el cobro en el Libro Diario.",
+        )
+
+    pagos_previos = (
+        db.query(models.TransaccionLibroDiario)
+        .filter_by(id_cuenta_vecino=cuenta.id, tipo_movimiento="pago_fiado")
+        .count()
+    )
+    if pagos_previos > 0:
+        raise HTTPException(
+            status_code=400,
+            detail="Esta cuenta tiene abonos registrados. Revierte primero los cobros desde el Libro Diario.",
+        )
+
+    qty_restore: dict[int, int] = {}
+    for det in cuenta.detalles:
+        if det.id_sabor_variante is not None:
+            qty_restore[det.id_sabor_variante] = qty_restore.get(det.id_sabor_variante, 0) + int(det.cantidad)
+
+    if qty_restore:
+        sabores = (
+            db.query(models.SaborVariante)
+            .filter(models.SaborVariante.id.in_(sorted(qty_restore.keys())))
+            .order_by(models.SaborVariante.id.asc())
+            .with_for_update()
+            .all()
+        )
+        for sab in sabores:
+            sab.stock_actual += qty_restore[sab.id]
+
+    db.delete(cuenta)
+    db.commit()
+    return {"message": "Factura anulada y stock restaurado al inventario."}
 
 
 def _as_utc(dt: datetime | None) -> datetime:

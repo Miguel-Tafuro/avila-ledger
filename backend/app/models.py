@@ -163,6 +163,7 @@ class DetalleCuentaVecino(Base):
     fecha_consumo = Column(DateTime(timezone=True), default=func.now(), nullable=False)
 
     cuenta_vecino = relationship("CuentaVecino", back_populates="detalles")
+    sabor_variante = relationship("SaborVariante")
 
 
 class TransaccionLibroDiario(Base):
@@ -183,6 +184,7 @@ class TransaccionLibroDiario(Base):
     concepto = Column(String(255), nullable=False)
     referencia_pago = Column(String(100), nullable=True)
     notas = Column(Text, nullable=True)
+    metadata_json = Column(Text, nullable=True)
 
     cuenta_origen = relationship("CuentaFinanciera", foreign_keys=[id_cuenta_origen])
     cuenta_destino = relationship("CuentaFinanciera", foreign_keys=[id_cuenta_destino])
