@@ -67,6 +67,9 @@ export default function App() {
       try {
         const me = await apiRequest("/api/auth/me");
         setSession(me);
+        if (new URLSearchParams(window.location.search).has("token")) {
+          window.history.replaceState({}, document.title, window.location.pathname);
+        }
       } catch {
         setSession(null);
       } finally {
