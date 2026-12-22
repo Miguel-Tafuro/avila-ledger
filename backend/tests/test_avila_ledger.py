@@ -111,49 +111,52 @@ def test_overpayment_rounding_and_no_negative_profit(client):
     stock_inicial = fresa["stock_actual"]
 
     # 1. Pago de más: 1 paleta ($1.60 = 160 Bs, costo $0.90), cliente transfiere 200 Bs ($2.00)
-    v1 = client.post(
-        "/api/admin/ventas/contado",
-        json={
-            "items": [{"id_sabor_variante": fresa["id"], "cantidad": 1}],
-            "id_cuenta_destino": banco_id,
-            "monto_recibido_nativo": 200,
-        },
+    f1 = client.post(
+        "/api/admin/fiados/agregar",
+        json={"es_cliente_eventual": True, "items": [{"id_sabor_variante": fresa["id"], "cantidad": 1}]},
     )
-    assert v1.status_code == 201
+    assert f1.status_code == 201
+    v1 = client.post(
+        f"/api/admin/fiados/{f1.json()['id']}/pagar",
+        json={"pagos": [{"id_cuenta_destino": banco_id, "monto_recibido_nativo": 200}], "es_abono_parcial": False},
+    )
+    assert v1.status_code == 200
     d1 = v1.json()
     assert d1["monto_recibido_nativo"] == 200.0
     assert d1["impacto_capital_usd"] == 0.90
     assert d1["impacto_ganancia_usd"] == 1.10  # $2.00 - $0.90
 
     # 2. Descuento por redondeo: 1 paleta ($1.60 = 160 Bs), se acuerda 150 Bs ($1.50 >= costo $0.90)
-    v2 = client.post(
-        "/api/admin/ventas/contado",
-        json={
-            "items": [{"id_sabor_variante": fresa["id"], "cantidad": 1}],
-            "id_cuenta_destino": banco_id,
-            "monto_recibido_nativo": 150,
-        },
+    f2 = client.post(
+        "/api/admin/fiados/agregar",
+        json={"es_cliente_eventual": True, "items": [{"id_sabor_variante": fresa["id"], "cantidad": 1}]},
     )
-    assert v2.status_code == 201
+    assert f2.status_code == 201
+    v2 = client.post(
+        f"/api/admin/fiados/{f2.json()['id']}/pagar",
+        json={"pagos": [{"id_cuenta_destino": banco_id, "monto_recibido_nativo": 150}], "es_abono_parcial": False},
+    )
+    assert v2.status_code == 200
     d2 = v2.json()
     assert d2["impacto_capital_usd"] == 0.90
     assert d2["impacto_ganancia_usd"] == 0.60
 
-    # 3. Rechazar monto por debajo del costo de capital ($0.90 = 90 Bs)
+    # 3. Rechazar liquidación total por debajo del costo de capital ($0.90 = 90 Bs)
+    f3 = client.post(
+        "/api/admin/fiados/agregar",
+        json={"es_cliente_eventual": True, "items": [{"id_sabor_variante": fresa["id"], "cantidad": 1}]},
+    )
+    assert f3.status_code == 201
     v_bad = client.post(
-        "/api/admin/ventas/contado",
-        json={
-            "items": [{"id_sabor_variante": fresa["id"], "cantidad": 1}],
-            "id_cuenta_destino": banco_id,
-            "monto_recibido_nativo": 80,
-        },
+        f"/api/admin/fiados/{f3.json()['id']}/pagar",
+        json={"pagos": [{"id_cuenta_destino": banco_id, "monto_recibido_nativo": 80}], "es_abono_parcial": False},
     )
     assert v_bad.status_code == 400
 
-    # Verificar stock descontado exactamente en 2 (solo v1 y v2)
+    # Verificar stock descontado al generar las 3 facturas
     productos_despues = client.get("/api/admin/inventario/productos").json()
     fresa_despues = next(p for p in productos_despues if p["id"] == paleta_prod["id"])["sabores"][0]
-    assert fresa_despues["stock_actual"] == stock_inicial - 2
+    assert fresa_despues["stock_actual"] == stock_inicial - 3
 
 
 def test_hielo_zero_cost_is_100_percent_profit(client):
@@ -165,15 +168,16 @@ def test_hielo_zero_cost_is_100_percent_profit(client):
     hielo = next(p for p in productos if p["categoria"] == "hielo")
     hielo_sabor = hielo["sabores"][0]
 
-    v = client.post(
-        "/api/admin/ventas/contado",
-        json={
-            "items": [{"id_sabor_variante": hielo_sabor["id"], "cantidad": 2}],
-            "id_cuenta_destino": usd_id,
-            "monto_recibido_nativo": 2.00,
-        },
+    fac = client.post(
+        "/api/admin/fiados/agregar",
+        json={"es_cliente_eventual": True, "items": [{"id_sabor_variante": hielo_sabor["id"], "cantidad": 2}]},
     )
-    assert v.status_code == 201
+    assert fac.status_code == 201
+    v = client.post(
+        f"/api/admin/fiados/{fac.json()['id']}/pagar",
+        json={"pagos": [{"id_cuenta_destino": usd_id, "monto_recibido_nativo": 2.00}], "es_abono_parcial": False},
+    )
+    assert v.status_code == 200
     assert v.json()["impacto_capital_usd"] == 0.0
     assert v.json()["impacto_ganancia_usd"] == 2.0
 
@@ -308,7 +312,7 @@ def test_soft_delete_producto_y_sabor_preserva_historial(client):
     assert r_vender_borrado.status_code == 404
     r_reponer_borrado = client.post(
         "/api/admin/inventario/reponer",
-        json={"id_sabor_variante": fresa["id"], "cantidad": 5, "origen": "carga_directa"},
+        json={"items": [{"id_sabor_variante": fresa["id"], "cantidad": 5}], "origen": "carga_directa"},
     )
     assert r_reponer_borrado.status_code == 404
 
@@ -464,8 +468,7 @@ def test_pago_mixto_multiples_billeteras_capital_first(client):
     rep = client.post(
         "/api/admin/inventario/reponer",
         json={
-            "id_sabor_variante": torta_sabor["id"],
-            "cantidad": 2,
+            "items": [{"id_sabor_variante": torta_sabor["id"], "cantidad": 2}],
             "origen": "compra_tesoreria",
             "id_cuenta_origen": usd_id,
             "monto_pagado_nativo": 1.00,
@@ -497,13 +500,13 @@ def test_consumo_propio_regalo_descuenta_stock_y_cubre_capital_desde_ganancia(cl
     fresa = paletas["sabores"][0]
     stock_fresa_ini = fresa["stock_actual"]
 
+    fac_hielo = client.post(
+        "/api/admin/fiados/agregar",
+        json={"es_cliente_eventual": True, "items": [{"id_sabor_variante": hielo_sabor["id"], "cantidad": 2}]},
+    ).json()
     client.post(
-        "/api/admin/ventas/contado",
-        json={
-            "items": [{"id_sabor_variante": hielo_sabor["id"], "cantidad": 2}],
-            "id_cuenta_destino": usd_id,
-            "monto_recibido_nativo": 2.00,
-        },
+        f"/api/admin/fiados/{fac_hielo['id']}/pagar",
+        json={"pagos": [{"id_cuenta_destino": usd_id, "monto_recibido_nativo": 2.00}], "es_abono_parcial": False},
     )
 
     # Regalar / consumir 1 paleta (costo $0.90): stock baja -1, Capital sube +$0.90, Ganancia baja -$0.90, billetera intacta
@@ -857,6 +860,19 @@ def test_libro_diario_paginado_busqueda_y_filtros_fecha(client):
         f"/api/admin/tesoreria/movimientos/paginado?fecha_desde={d_120.isoformat()}&fecha_hasta={d_45.isoformat()}"
     ).json()
     assert q_range["total"] == 2
+
+    # Filtro por una etiqueta (pago_fiado -> 1) y por múltiples etiquetas (pago_fiado,inyeccion_capital -> 15)
+    q_tag_one = client.get("/api/admin/tesoreria/movimientos/paginado?tipo_movimiento=pago_fiado").json()
+    assert q_tag_one["total"] == 1
+    assert q_tag_one["items"][0]["tipo_movimiento"] == "pago_fiado"
+
+    q_tag_multi = client.get(
+        "/api/admin/tesoreria/movimientos/paginado?tipo_movimiento=pago_fiado,inyeccion_capital"
+    ).json()
+    assert q_tag_multi["total"] == 15
+
+    q_tag_empty = client.get("/api/admin/tesoreria/movimientos/paginado?tipo_movimiento=gasto_operativo").json()
+    assert q_tag_empty["total"] == 0
 
 
 def test_inyeccion_ganancia_reclasificacion_y_desborde_automatico(client):
