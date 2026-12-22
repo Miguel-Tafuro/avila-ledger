@@ -585,7 +585,7 @@ def test_reponer_lote_multi_sabor_en_un_solo_pago_con_comision(client):
     movs = client.get("/api/admin/tesoreria/movimientos").json()
     compra_mov = next(m for m in movs if m["tipo_movimiento"] == "compra_inventario")
     assert compra_mov["monto_moneda_cuenta"] == 1805.40
-    assert "1800.00 + 5.40 com." in compra_mov["concepto"]
+    assert "1800.00 + 5.40 = 1805.40" in compra_mov["concepto"]
 
 
 def test_retiro_capital_en_dos_partes_con_comision_pago_movil(client):
@@ -625,7 +625,7 @@ def test_retiro_capital_en_dos_partes_con_comision_pago_movil(client):
     ret_mov = next(m for m in movs if m["tipo_movimiento"] == "retiro_capital")
     assert ret_mov["monto_moneda_cuenta"] == 1003.00
     assert ret_mov["impacto_capital"] == -10.03
-    assert "1000.00 + 3.00 com." in ret_mov["concepto"]
+    assert "1000.00 + 3.00 = 1003.00" in ret_mov["concepto"]
 
 
 def test_factura_con_delivery_personalizado_y_ganancia_100_porciento(client):
@@ -964,3 +964,259 @@ def test_inyeccion_ganancia_reclasificacion_y_desborde_automatico(client):
     assert b4["capital_liquido_usd"] == 0.00
     assert b4["ganancia_liquida_usd"] == 2.25
     assert b4["liquidez_total_usd"] == 2.25
+
+
+def test_montos_en_n_partes_tesoreria_y_compra_lote(client):
+    client.put("/api/admin/tasas/manual", json={"tasa_usd_bcv": 100, "tasa_eur_bcv": 108})
+    bal_ini = client.get("/api/admin/tesoreria/balance").json()
+    banco_id = next(c["id"] for c in bal_ini["cuentas"] if c["tipo"] == "banco_ves")
+
+    # 1. Inyección en 3 partes (1000 + 500 + 250 = 1750 Bs = $17.50)
+    r_inj = client.post(
+        "/api/admin/tesoreria/movimientos",
+        json={
+            "tipo_movimiento": "inyeccion_capital",
+            "id_cuenta_destino": banco_id,
+            "partes_monto": [1000, 500, 250],
+            "concepto": "Aporte fraccionado",
+        },
+    )
+    assert r_inj.status_code == 201
+    assert r_inj.json()["monto_total_moneda_cuenta"] == 1750.00
+
+    # 2. Retiro de capital en 4 partes (300 + 150 + 50 + 2.50 = 502.50 Bs = $5.03)
+    r_ret = client.post(
+        "/api/admin/tesoreria/movimientos",
+        json={
+            "tipo_movimiento": "retiro_capital",
+            "id_cuenta_origen": banco_id,
+            "partes_monto": [300, 150, 50, 2.50],
+            "concepto": "Gasto multi-cuota",
+        },
+    )
+    assert r_ret.status_code == 201
+    assert r_ret.json()["monto_total_moneda_cuenta"] == 502.50
+
+    # 3. Compra de lote en inventario en 3 partes (400 + 200 + 3.00 = 603.00 Bs)
+    productos = client.get("/api/admin/inventario/productos").json()
+    paletas = next(p for p in productos if "Paletas" in p["nombre"])
+    s0, s1 = paletas["sabores"][0], paletas["sabores"][1]
+    r_rep = client.post(
+        "/api/admin/inventario/reponer",
+        json={
+            "items": [
+                {"id_sabor_variante": s0["id"], "cantidad": 4},
+                {"id_sabor_variante": s1["id"], "cantidad": 6},
+            ],
+            "origen": "compra_tesoreria",
+            "id_cuenta_origen": banco_id,
+            "partes_monto": [400, 200, 3.00],
+            "afecta_a": "capital",
+        },
+    )
+    assert r_rep.status_code == 200
+    assert r_rep.json()["total_unidades_agregadas"] == 10
+
+    bal_after = client.get("/api/admin/tesoreria/balance").json()
+    banco = next(c for c in bal_after["cuentas"] if c["tipo"] == "banco_ves")
+    assert banco["saldo_actual"] == 644.50  # 1750 - 502.50 - 603.00
+
+    movs = client.get("/api/admin/tesoreria/movimientos").json()
+    compra_mov = next(m for m in movs if m["tipo_movimiento"] == "compra_inventario")
+    assert "400.00 + 200.00 + 3.00 = 603.00" in compra_mov["concepto"]
+
+
+def test_rollback_atomico_compra_lote_cobro_mixto_regalo_y_anulacion_factura(client):
+    client.put("/api/admin/tasas/manual", json={"tasa_usd_bcv": 100, "tasa_eur_bcv": 108})
+    bal_ini = client.get("/api/admin/tesoreria/balance").json()
+    banco_id = next(c["id"] for c in bal_ini["cuentas"] if c["tipo"] == "banco_ves")
+    usd_id = next(c["id"] for c in bal_ini["cuentas"] if c["tipo"] == "efectivo_usd")
+
+    # Capital base: 2000 Bs ($20.00) + $5.00 USD -> liquidez $25.00
+    client.post(
+        "/api/admin/tesoreria/movimientos",
+        json={"tipo_movimiento": "inyeccion_capital", "id_cuenta_destino": banco_id, "monto": 2000, "concepto": "Base Bs"},
+    )
+    client.post(
+        "/api/admin/tesoreria/movimientos",
+        json={"tipo_movimiento": "inyeccion_capital", "id_cuenta_destino": usd_id, "monto": 5, "concepto": "Base USD"},
+    )
+
+    productos = client.get("/api/admin/inventario/productos").json()
+    paletas = next(p for p in productos if "Paletas" in p["nombre"])
+    s0, s1 = paletas["sabores"][0], paletas["sabores"][1]
+    stock0_ini, stock1_ini = s0["stock_actual"], s1["stock_actual"]
+
+    # --- A. Rollback de Compra de Lote ---
+    client.post(
+        "/api/admin/inventario/reponer",
+        json={
+            "items": [
+                {"id_sabor_variante": s0["id"], "cantidad": 5},
+                {"id_sabor_variante": s1["id"], "cantidad": 3},
+            ],
+            "origen": "compra_tesoreria",
+            "id_cuenta_origen": banco_id,
+            "partes_monto": [700, 20],
+            "afecta_a": "capital",
+        },
+    )
+    movs = client.get("/api/admin/tesoreria/movimientos").json()
+    compra_tx = next(m for m in movs if m["tipo_movimiento"] == "compra_inventario")
+
+    rev_compra = client.post(f"/api/admin/tesoreria/movimientos/{compra_tx['id']}/revertir")
+    assert rev_compra.status_code == 200
+    assert rev_compra.json()["stock_ajustado"] is True
+    assert rev_compra.json()["transacciones_eliminadas"] == 1
+
+    # Stock y saldo banco restaurados al 100%
+    p_after_c = next(p for p in client.get("/api/admin/inventario/productos").json() if p["id"] == paletas["id"])
+    s_map = {s["id"]: s["stock_actual"] for s in p_after_c["sabores"]}
+    assert s_map[s0["id"]] == stock0_ini
+    assert s_map[s1["id"]] == stock1_ini
+    b_after_c = client.get("/api/admin/tesoreria/balance").json()
+    assert next(c for c in b_after_c["cuentas"] if c["id"] == banco_id)["saldo_actual"] == 2000.00
+    assert b_after_c["capital_liquido_usd"] == 25.00
+
+    # --- B. Rollback de Cobro Mixto (Efectivo USD + Banco Bs.) reabre la factura ---
+    vec = client.post("/api/admin/vecinos", json={"nombre": "Pedro Rollback", "casa_apto": "2-B"}).json()
+    cuenta = client.post(
+        "/api/admin/fiados/agregar",
+        json={"id_vecino": vec["id"], "items": [{"id_sabor_variante": s0["id"], "cantidad": 2}]},  # $3.20 (costo $1.80)
+    ).json()
+    assert cuenta["saldo_pendiente_usd"] == 3.20
+
+    pago = client.post(
+        f"/api/admin/fiados/{cuenta['id']}/pagar",
+        json={
+            "pagos": [
+                {"id_cuenta_destino": usd_id, "monto_recibido_nativo": 1.20},
+                {"id_cuenta_destino": banco_id, "monto_recibido_nativo": 200.00, "referencia_pago": "PM-RB"},
+            ],
+            "es_abono_parcial": False,
+        },
+    )
+    assert pago.status_code == 200
+    assert pago.json()["estado_cuenta"] == "pagada"
+
+    # Revertir cualquiera de los dos asientos del pago mixto revierte ambos en bloque y reabre la cuenta
+    movs_p = client.get("/api/admin/tesoreria/movimientos").json()
+    pago_tx = next(m for m in movs_p if m["tipo_movimiento"] == "pago_fiado")
+    rev_pago = client.post(f"/api/admin/tesoreria/movimientos/{pago_tx['id']}/revertir")
+    assert rev_pago.status_code == 200
+    assert rev_pago.json()["transacciones_eliminadas"] == 2
+    assert rev_pago.json()["cuenta_vecino_reabierta"] is True
+
+    # Billeteras y Capital/Ganancia exactamente como antes del cobro
+    b_after_p = client.get("/api/admin/tesoreria/balance").json()
+    assert next(c for c in b_after_p["cuentas"] if c["id"] == banco_id)["saldo_actual"] == 2000.00
+    assert next(c for c in b_after_p["cuentas"] if c["id"] == usd_id)["saldo_actual"] == 5.00
+    assert b_after_p["capital_liquido_usd"] == 25.00
+    assert b_after_p["ganancia_liquida_usd"] == 0.00
+
+    # La factura volvió a Por Cobrar / Fiados con saldo completo $3.20
+    abiertas = client.get("/api/admin/fiados?estado=abierta").json()
+    c_reabierta = next(c for c in abiertas if c["id"] == cuenta["id"])
+    assert c_reabierta["saldo_pendiente_usd"] == 3.20
+
+    # --- C. Anulación de Factura Abierta restaura el stock ---
+    anul = client.delete(f"/api/admin/fiados/{cuenta['id']}/anular")
+    assert anul.status_code == 200
+    assert client.get("/api/admin/fiados?estado=abierta").json() == []
+    p_after_a = next(p for p in client.get("/api/admin/inventario/productos").json() if p["id"] == paletas["id"])
+    assert next(s for s in p_after_a["sabores"] if s["id"] == s0["id"])["stock_actual"] == stock0_ini
+
+    # --- D. Rollback de Regalo / Consumo Propio ---
+    client.post(
+        "/api/admin/tesoreria/movimientos",
+        json={"tipo_movimiento": "inyeccion_ganancia", "id_cuenta_destino": usd_id, "monto": 3.00, "concepto": "Ganancia"},
+    )
+    client.post(
+        "/api/admin/inventario/consumo-propio",
+        json={"items": [{"id_sabor_variante": s0["id"], "cantidad": 1}], "motivo": "Prueba rollback"},
+    )
+    movs_r = client.get("/api/admin/tesoreria/movimientos").json()
+    reg_tx = next(m for m in movs_r if m["tipo_movimiento"] == "consumo_propio")
+    rev_reg = client.post(f"/api/admin/tesoreria/movimientos/{reg_tx['id']}/revertir")
+    assert rev_reg.status_code == 200
+    assert rev_reg.json()["stock_ajustado"] is True
+
+    p_after_r = next(p for p in client.get("/api/admin/inventario/productos").json() if p["id"] == paletas["id"])
+    assert next(s for s in p_after_r["sabores"] if s["id"] == s0["id"])["stock_actual"] == stock0_ini
+    b_after_r = client.get("/api/admin/tesoreria/balance").json()
+    assert b_after_r["capital_liquido_usd"] == 25.00
+    assert b_after_r["ganancia_liquida_usd"] == 3.00
+
+
+def test_editar_vecino_y_formato_recibo_whatsapp_v13(client):
+    import re
+
+    client.put("/api/admin/tasas/manual", json={"tasa_usd_bcv": 100, "tasa_eur_bcv": 108})
+
+    # 1. Crear y editar datos de un vecino
+    v = client.post(
+        "/api/admin/vecinos",
+        json={"nombre": "Ana Inicial", "telefono": "0414-0000000", "casa_apto": "1-A"},
+    ).json()
+    v_upd = client.put(
+        f"/api/admin/vecinos/{v['id']}",
+        json={
+            "nombre": "Ana Actualizada",
+            "telefono": "0424-1112233",
+            "casa_apto": "4-C",
+            "notas": "Prefiere delivery",
+        },
+    )
+    assert v_upd.status_code == 200
+    vd = v_upd.json()
+    assert vd["nombre"] == "Ana Actualizada"
+    assert vd["telefono"] == "0424-1112233"
+    assert vd["casa_apto"] == "4-C"
+    assert vd["notas"] == "Prefiere delivery"
+
+    # Crear perfil Pago Móvil con alias interno que NO debe aparecer en la factura al cliente
+    pm = client.post(
+        "/api/admin/pagos-moviles",
+        json={
+            "alias": "Alias Interno Secreto BNC",
+            "banco": "0191 - BNC",
+            "cedula_rif": "V-12345678",
+            "telefono": "0412-5556677",
+            "es_predeterminado": True,
+        },
+    )
+    assert pm.status_code == 201
+    pm_id = pm.json()["id"]
+
+    # 2. Facturar 2 sabores de Paletas + 1 Refresco
+    productos = client.get("/api/admin/inventario/productos").json()
+    paletas = next(p for p in productos if "Paletas" in p["nombre"])
+    fresa = next(s for s in paletas["sabores"] if "Fresa" in s["nombre_sabor"])
+    brownie = next(s for s in paletas["sabores"] if "Brownie" in s["nombre_sabor"])
+
+    cuenta = client.post(
+        "/api/admin/fiados/agregar",
+        json={
+            "id_vecino": v["id"],
+            "items": [
+                {"id_sabor_variante": fresa["id"], "cantidad": 1},
+                {"id_sabor_variante": brownie["id"], "cantidad": 2},
+            ],
+        },
+    ).json()
+
+    # Verificar etiquetas compactas en API (sin repetir "Paletas artesanales rellenas")
+    descs = [d["descripcion_item"] for d in cuenta["detalles"]]
+    assert all("Paletas artesanales" not in d for d in descs)
+    assert any("Fresa" in d and "🍦" in d for d in descs)
+    assert any("Brownie" in d and "🍦" in d for d in descs)
+
+    # Verificar recibo WhatsApp: sin nombre repetitivo, fecha [DD MES], sin alias interno de Pago Móvil
+    recibo = client.get(f"/api/admin/fiados/{cuenta['id']}/factura?id_pago_movil={pm_id}").json()
+    msg = recibo["mensaje"]
+    assert "Paletas artesanales" not in msg
+    assert "Fresa" in msg and "Brownie" in msg
+    assert re.search(r"\[\d{2} (ENE|FEB|MAR|ABR|MAY|JUN|JUL|AGO|SEP|OCT|NOV|DIC)\]", msg)
+    assert "Alias Interno Secreto BNC" not in msg
+    assert "💳 *Datos de Pago Móvil:*" in msg
+    assert "0191 - BNC" in msg
