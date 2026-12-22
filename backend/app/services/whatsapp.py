@@ -98,55 +98,6 @@ def _bloque_pago_movil(pago_movil: Optional[MetodoPagoMovil]) -> List[str]:
     ]
 
 
-def generar_recibo_venta_whatsapp(
-    db: Session,
-    items: List[dict],
-    subtotal_usd: Decimal,
-    tasa_usd_bcv: Decimal,
-    numero_recibo: str,
-    cliente_nombre: Optional[str] = None,
-    id_pago_movil: Optional[int] = None,
-) -> str:
-    config = db.query(ConfiguracionNegocio).first()
-    negocio = config.nombre_negocio if config else "Lomas del Ávila"
-
-    pm = None
-    if id_pago_movil:
-        pm = db.query(MetodoPagoMovil).filter_by(id=id_pago_movil, activo=True).first()
-    if not pm:
-        pm = (
-            db.query(MetodoPagoMovil)
-            .filter_by(activo=True)
-            .order_by(MetodoPagoMovil.es_predeterminado.desc(), MetodoPagoMovil.id.asc())
-            .first()
-        )
-
-    total_ves = q2(subtotal_usd * tasa_usd_bcv)
-    lines = [
-        f"🧾 *Nota de Pedido — {negocio}*",
-        f"Ref: {numero_recibo}",
-    ]
-    if cliente_nombre:
-        lines.append(f"Cliente: {cliente_nombre}")
-    lines.append("")
-    lines.append("📦 *Detalle:*")
-    for it in items:
-        lines.append(f"• {it['cantidad']}x {it['descripcion']} — {format_price_ve(it['subtotal_usd'])}")
-
-    lines.extend(
-        [
-            "",
-            f"💵 *Total:* {format_price_ve(subtotal_usd)}",
-            f"🇻🇪 *Total Bs. (BCV {float(tasa_usd_bcv):.2f}):* {format_bs_ve(total_ves)}",
-            "",
-            *_bloque_pago_movil(pm),
-            "",
-            "¡Gracias por tu compra! 🙌",
-        ]
-    )
-    return "\n".join(lines)
-
-
 def generar_recibo_fiado_whatsapp(
     db: Session,
     cuenta_vecino: CuentaVecino,

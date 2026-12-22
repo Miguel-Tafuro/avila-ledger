@@ -274,7 +274,7 @@ def listar_movimientos_libro_diario_paginado(
     ),
     fecha_desde: Optional[date] = Query(default=None),
     fecha_hasta: Optional[date] = Query(default=None),
-    tipo_movimiento: Optional[str] = Query(default=None, max_length=40),
+    tipo_movimiento: Optional[str] = Query(default=None, max_length=300),
     db: Session = Depends(get_db),
     _admin: str = Depends(auth.get_current_admin),
 ):
@@ -287,8 +287,10 @@ def listar_movimientos_libro_diario_paginado(
     if fin_excl_utc is not None:
         query = query.filter(tx.fecha < _to_db_utc(fin_excl_utc, db))
 
-    if tipo_movimiento and tipo_movimiento.strip() and tipo_movimiento != "todos":
-        query = query.filter(tx.tipo_movimiento == tipo_movimiento.strip())
+    if tipo_movimiento and tipo_movimiento.strip():
+        tipos = [t.strip() for t in tipo_movimiento.split(",") if t.strip() and t.strip() != "todos"]
+        if tipos:
+            query = query.filter(tx.tipo_movimiento.in_(tipos))
 
     if q and q.strip():
         term = q.strip()
@@ -562,9 +564,8 @@ def reponer_inventario(
     db: Session = Depends(get_db),
     _admin: str = Depends(auth.get_current_admin),
 ):
-    items_raw = datos.get_normalized_items()
     qty_by_sabor = {}
-    for it in items_raw:
+    for it in datos.items:
         qty_by_sabor[it.id_sabor_variante] = qty_by_sabor.get(it.id_sabor_variante, 0) + it.cantidad
 
     sorted_ids = sorted(qty_by_sabor.keys())
@@ -682,42 +683,8 @@ def registrar_consumo_propio_endpoint(
 
 
 # =============================================================================
-# 5. POS CASH SALES & CONSOLIDATED NEIGHBOR TABS ("FIADOS")
+# 5. UNIFIED INVOICING & CONSOLIDATED NEIGHBOR TABS ("FIADOS")
 # =============================================================================
-
-@app.post("/api/admin/ventas/contado", response_model=schemas.VentaContadoResponse, status_code=status.HTTP_201_CREATED)
-def crear_venta_contado(
-    datos: schemas.VentaContadoCreate,
-    db: Session = Depends(get_db),
-    _admin: str = Depends(auth.get_current_admin),
-):
-    venta, resolved_items = accounting.registrar_venta_contado(db, datos)
-    texto_ws = whatsapp.generar_recibo_venta_whatsapp(
-        db=db,
-        items=resolved_items,
-        subtotal_usd=Decimal(str(venta.subtotal_usd)),
-        tasa_usd_bcv=Decimal(str(venta.tasa_usd_bcv)),
-        numero_recibo=venta.numero_recibo,
-        cliente_nombre=venta.cliente_nombre,
-        id_pago_movil=venta.id_pago_movil,
-    )
-    return schemas.VentaContadoResponse(
-        id=venta.id,
-        numero_recibo=venta.numero_recibo,
-        cliente_nombre=venta.cliente_nombre,
-        subtotal_usd=float(venta.subtotal_usd),
-        costo_total_usd=float(venta.costo_total_usd),
-        tasa_usd_bcv=float(venta.tasa_usd_bcv),
-        monto_esperado_ves=float(venta.monto_esperado_ves),
-        monto_recibido_nativo=float(venta.monto_recibido_nativo),
-        moneda_recibida=venta.moneda_recibida,
-        ingreso_usd_equivalente=float(venta.ingreso_usd_equivalente),
-        impacto_capital_usd=float(venta.impacto_capital_usd),
-        impacto_ganancia_usd=float(venta.impacto_ganancia_usd),
-        resumen_items=venta.resumen_items,
-        texto_recibo_whatsapp=texto_ws,
-        creado_en=venta.creado_en,
-    )
 
 
 @app.get("/api/admin/vecinos", response_model=List[schemas.VecinoResponse])

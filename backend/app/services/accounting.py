@@ -1,4 +1,3 @@
-import secrets
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import List, Tuple
@@ -124,76 +123,6 @@ def _consume_inventory_items(
         )
 
     return resolved, q2(subtotal_usd), q2(costo_total_usd)
-
-
-def registrar_venta_contado(db: Session, datos: schemas.VentaContadoCreate) -> Tuple[models.VentaContado, List[dict]]:
-    cuenta = (
-        db.query(models.CuentaFinanciera)
-        .filter_by(id=datos.id_cuenta_destino)
-        .with_for_update()
-        .first()
-    )
-    if not cuenta or not cuenta.activa:
-        raise HTTPException(status_code=404, detail="Billetera receptora no encontrada.")
-
-    tasa = get_latest_rate(db)
-    tasa_usd = Decimal(str(tasa.tasa_usd_bcv))
-
-    resolved_items, subtotal_usd, costo_total_usd = _consume_inventory_items(db, datos.items)
-    monto_esperado_ves = q2(subtotal_usd * tasa_usd)
-
-    if datos.monto_recibido_nativo is not None:
-        monto_recibido = q2(datos.monto_recibido_nativo)
-    else:
-        monto_recibido = subtotal_usd if cuenta.moneda == "USD" else monto_esperado_ves
-
-    ingreso_usd = native_to_usd(monto_recibido, cuenta.moneda, tasa_usd)
-    imp_cap, imp_gan = compute_capital_first_split(ingreso_usd, costo_total_usd, ZERO, es_abono_parcial=False)
-
-    resumen_texto = " | ".join(
-        f"{it['cantidad']}x {it['descripcion']} (${it['subtotal_usd']:.2f})" for it in resolved_items
-    )
-    numero_recibo = f"REC-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}-{secrets.token_hex(2).upper()}"
-
-    venta = models.VentaContado(
-        numero_recibo=numero_recibo,
-        cliente_nombre=datos.cliente_nombre.strip() if datos.cliente_nombre else None,
-        id_cuenta_destino=cuenta.id,
-        id_pago_movil=datos.id_pago_movil,
-        subtotal_usd=subtotal_usd,
-        costo_total_usd=costo_total_usd,
-        tasa_usd_bcv=tasa_usd,
-        monto_esperado_ves=monto_esperado_ves,
-        monto_recibido_nativo=monto_recibido,
-        moneda_recibida=cuenta.moneda,
-        ingreso_usd_equivalente=ingreso_usd,
-        impacto_capital_usd=imp_cap,
-        impacto_ganancia_usd=imp_gan,
-        referencia_pago=datos.referencia_pago,
-        resumen_items=resumen_texto,
-    )
-    db.add(venta)
-    db.flush()
-
-    cuenta.saldo_actual = q2(Decimal(str(cuenta.saldo_actual)) + monto_recibido)
-
-    asiento = models.TransaccionLibroDiario(
-        tipo_movimiento="venta_contado",
-        id_cuenta_destino=cuenta.id,
-        id_venta_contado=venta.id,
-        moneda_operacion=cuenta.moneda,
-        monto_moneda_cuenta=monto_recibido,
-        tasa_bcv_aplicada=tasa_usd,
-        monto_usd_equivalente=ingreso_usd,
-        impacto_capital=imp_cap,
-        impacto_ganancia=imp_gan,
-        concepto=f"Venta {numero_recibo} ({cuenta.nombre}): {resumen_texto[:140]}",
-        referencia_pago=datos.referencia_pago,
-    )
-    db.add(asiento)
-    db.commit()
-    db.refresh(venta)
-    return venta, resolved_items
 
 
 def agregar_a_fiado_vecino(db: Session, datos: schemas.FiadoAgregarRequest) -> models.CuentaVecino:

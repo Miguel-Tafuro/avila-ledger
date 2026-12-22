@@ -165,28 +165,6 @@ class DetalleCuentaVecino(Base):
     cuenta_vecino = relationship("CuentaVecino", back_populates="detalles")
 
 
-class VentaContado(Base):
-    __tablename__ = "venta_contado"
-
-    id = Column(Integer, primary_key=True, index=True)
-    numero_recibo = Column(String(40), unique=True, nullable=False, index=True)
-    cliente_nombre = Column(String(120), nullable=True)
-    id_cuenta_destino = Column(Integer, ForeignKey("cuenta_financiera.id", ondelete="RESTRICT"), nullable=False)
-    id_pago_movil = Column(Integer, ForeignKey("metodo_pago_movil.id", ondelete="SET NULL"), nullable=True)
-    subtotal_usd = Column(Numeric(14, 2), nullable=False)
-    costo_total_usd = Column(Numeric(14, 2), nullable=False)
-    tasa_usd_bcv = Column(Numeric(14, 4), nullable=False)
-    monto_esperado_ves = Column(Numeric(14, 2), nullable=False)
-    monto_recibido_nativo = Column(Numeric(14, 2), nullable=False)
-    moneda_recibida = Column(String(10), nullable=False)
-    ingreso_usd_equivalente = Column(Numeric(14, 2), nullable=False)
-    impacto_capital_usd = Column(Numeric(14, 2), nullable=False)
-    impacto_ganancia_usd = Column(Numeric(14, 2), nullable=False)
-    referencia_pago = Column(String(100), nullable=True)
-    resumen_items = Column(Text, nullable=False)
-    creado_en = Column(DateTime(timezone=True), default=func.now())
-
-
 class TransaccionLibroDiario(Base):
     __tablename__ = "transaccion_libro_diario"
 
@@ -196,7 +174,6 @@ class TransaccionLibroDiario(Base):
     id_cuenta_origen = Column(Integer, ForeignKey("cuenta_financiera.id", ondelete="SET NULL"), nullable=True)
     id_cuenta_destino = Column(Integer, ForeignKey("cuenta_financiera.id", ondelete="SET NULL"), nullable=True)
     id_cuenta_vecino = Column(Integer, ForeignKey("cuenta_vecino.id", ondelete="SET NULL"), nullable=True)
-    id_venta_contado = Column(Integer, ForeignKey("venta_contado.id", ondelete="SET NULL"), nullable=True)
     moneda_operacion = Column(String(10), nullable=False, default="USD")
     monto_moneda_cuenta = Column(Numeric(14, 2), nullable=False)
     tasa_bcv_aplicada = Column(Numeric(14, 4), nullable=False)

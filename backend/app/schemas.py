@@ -139,9 +139,7 @@ class CarritoItemInput(BaseModel):
 
 
 class ReponerStockRequest(BaseModel):
-    id_sabor_variante: Optional[int] = None
-    cantidad: Optional[int] = Field(default=None, gt=0)
-    items: Optional[List[CarritoItemInput]] = None
+    items: List[CarritoItemInput] = Field(..., min_length=1)
     origen: str = Field(..., pattern="^(carga_directa|compra_tesoreria)$")
     id_cuenta_origen: Optional[int] = None
     monto_pagado_nativo: Optional[Decimal] = Field(default=None, gt=0)
@@ -149,19 +147,6 @@ class ReponerStockRequest(BaseModel):
     afecta_a: str = Field(default="capital", pattern="^(capital|ganancia)$")
     referencia_pago: Optional[str] = None
     notas: Optional[str] = None
-
-    @model_validator(mode="after")
-    def validate_items_lote(self):
-        if self.items and len(self.items) > 0:
-            return self
-        if self.id_sabor_variante is not None and self.cantidad is not None:
-            return self
-        raise ValueError("Debes indicar al menos un sabor y cantidad para reponer.")
-
-    def get_normalized_items(self) -> List[CarritoItemInput]:
-        if self.items and len(self.items) > 0:
-            return self.items
-        return [CarritoItemInput(id_sabor_variante=self.id_sabor_variante, cantidad=self.cantidad)]
 
 
 class ConsumoPropioRequest(BaseModel):
@@ -179,35 +164,8 @@ class ConsumoPropioResponse(BaseModel):
 
 
 # =============================================================================
-# 4. POS SALES & NEIGHBOR TABS ("FIADOS")
+# 4. UNIFIED INVOICING & NEIGHBOR TABS ("FIADOS")
 # =============================================================================
-
-
-class VentaContadoCreate(BaseModel):
-    items: List[CarritoItemInput] = Field(..., min_length=1)
-    id_cuenta_destino: int
-    monto_recibido_nativo: Optional[Decimal] = Field(default=None, gt=0)
-    id_pago_movil: Optional[int] = None
-    cliente_nombre: Optional[str] = None
-    referencia_pago: Optional[str] = None
-
-
-class VentaContadoResponse(BaseModel):
-    id: int
-    numero_recibo: str
-    cliente_nombre: Optional[str] = None
-    subtotal_usd: float
-    costo_total_usd: float
-    tasa_usd_bcv: float
-    monto_esperado_ves: float
-    monto_recibido_nativo: float
-    moneda_recibida: str
-    ingreso_usd_equivalente: float
-    impacto_capital_usd: float
-    impacto_ganancia_usd: float
-    resumen_items: str
-    texto_recibo_whatsapp: str
-    creado_en: datetime
 
 
 class VecinoCreate(BaseModel):
