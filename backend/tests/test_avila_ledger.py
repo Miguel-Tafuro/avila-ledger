@@ -1220,3 +1220,124 @@ def test_editar_vecino_y_formato_recibo_whatsapp_v13(client):
     assert "Alias Interno Secreto BNC" not in msg
     assert "💳 *Datos de Pago Móvil:*" in msg
     assert "0191 - BNC" in msg
+
+
+def test_magic_link_codigo_6_digitos_y_proteccion_intentos(client):
+    anon = TestClient(app)
+
+    # 1. Solicitar acceso en modo local: devuelve link + código de 6 dígitos
+    r = anon.post("/api/auth/magic-link", json={"email": "owner@test.local"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["dev_magic_link"] is not None
+    assert body["dev_otp_code"] is not None and len(body["dev_otp_code"]) == 6
+    token = body["dev_magic_link"].split("token=")[1]
+    otp = body["dev_otp_code"]
+
+    # 2. Código incorrecto rechazado
+    bad = anon.post("/api/auth/verify-code", json={"email": "owner@test.local", "code": "000000" if otp != "000000" else "999999"})
+    assert bad.status_code == 401
+
+    # 3. Verificar con el código de 6 dígitos (con espacio intermedio como en el correo)
+    ok = anon.post("/api/auth/verify-code", json={"email": "owner@test.local", "code": f"{otp[:3]} {otp[3:]}"})
+    assert ok.status_code == 200
+    assert ok.json()["authenticated"] is True
+    assert ok.json()["email"] == "owner@test.local"
+
+    # 4. Usar el código consume automáticamente el Magic Link hermano (un solo uso)
+    reuse_link = anon.post("/api/auth/verify", json={"token": token})
+    assert reuse_link.status_code == 401
+
+    # 5. Bloqueo tras 5 intentos fallidos de código
+    r2 = anon.post("/api/auth/magic-link", json={"email": "owner@test.local"}).json()
+    wrong_otp = "111111" if r2["dev_otp_code"] != "111111" else "222222"
+    for _ in range(5):
+        resp_fail = anon.post("/api/auth/verify-code", json={"email": "owner@test.local", "code": wrong_otp})
+        assert resp_fail.status_code == 401
+    # El 6to intento incluso con el código correcto ya fue bloqueado
+    resp_locked = anon.post("/api/auth/verify-code", json={"email": "owner@test.local", "code": r2["dev_otp_code"]})
+    assert resp_locked.status_code == 401
+
+
+def test_magic_link_produccion_rate_limit_multi_admin_y_proveedores(client, monkeypatch):
+    from app.config import Settings
+    from app.services import auth as auth_svc
+
+    prod_cfg = Settings(
+        app_env="production",
+        app_base_url="https://app.migueltafuro.com",
+        jwt_secret_key="x" * 48,
+        admin_email="owner@migueltafuro.com, socio@migueltafuro.com",
+        email_provider="resend",
+        resend_api_key="re_test_123",
+        email_from="Ávila Ledger <acceso@migueltafuro.com>",
+    )
+
+    sent_payloads = []
+
+    class FakeResp:
+        status_code = 200
+        text = '{"id":"em_123"}'
+
+    def fake_httpx_post(url, headers=None, json=None, timeout=None):
+        sent_payloads.append({"url": url, "headers": headers, "json": json})
+        return FakeResp()
+
+    monkeypatch.setattr(auth_svc.httpx, "post", fake_httpx_post)
+
+    db = SessionLocal()
+    try:
+        # 1. Correo secundario autorizado envía vía Resend API y NUNCA expone dev_link/dev_otp en producción
+        dev_link, dev_otp, email_sent = auth_svc.request_magic_link("socio@migueltafuro.com", db, prod_cfg)
+        assert email_sent is True
+        assert dev_link is None
+        assert dev_otp is None
+        assert len(sent_payloads) == 1
+        assert sent_payloads[0]["url"] == "https://api.resend.com/emails"
+        assert sent_payloads[0]["json"]["to"] == ["socio@migueltafuro.com"]
+        assert "https://app.migueltafuro.com/?token=" in sent_payloads[0]["json"]["text"]
+
+        # 2. Rate-limit inmediato en producción (cooldown de 30s -> HTTP 429)
+        with pytest.raises(Exception) as exc_info:
+            auth_svc.request_magic_link("socio@migueltafuro.com", db, prod_cfg)
+        assert getattr(exc_info.value, "status_code", None) == 429
+
+        # 3. Correo no autorizado retorna silenciosamente (sin enumeración de usuarios)
+        d_l, d_o, e_s = auth_svc.request_magic_link("intruso@otro.com", db, prod_cfg)
+        assert (d_l, d_o, e_s) == (None, None, False)
+
+        # 4. SMTP SSL (puerto 465) usa SMTP_SSL
+        smtp_ssl_calls = []
+
+        class FakeSMTPSSL:
+            def __init__(self, host, port, timeout=None):
+                smtp_ssl_calls.append(("init", host, port))
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def login(self, u, p):
+                smtp_ssl_calls.append(("login", u))
+            def send_message(self, msg):
+                smtp_ssl_calls.append(("send", msg["To"]))
+
+        monkeypatch.setattr(auth_svc.smtplib, "SMTP_SSL", FakeSMTPSSL)
+        smtp_cfg = Settings(
+            app_env="production",
+            app_base_url="https://app.migueltafuro.com",
+            jwt_secret_key="y" * 48,
+            admin_email="owner@migueltafuro.com",
+            email_provider="smtp",
+            smtp_host="smtp.gmail.com",
+            smtp_port=465,
+            smtp_user="owner@gmail.com",
+            smtp_password="app_password_test",
+            smtp_use_tls=False,
+        )
+        ok_smtp, prov = auth_svc.send_magic_link_email("owner@migueltafuro.com", "https://app.migueltafuro.com/?token=abc", "123456", smtp_cfg)
+        assert ok_smtp is True
+        assert prov == "smtp"
+        assert ("init", "smtp.gmail.com", 465) in smtp_ssl_calls
+        assert ("send", "owner@migueltafuro.com") in smtp_ssl_calls
+    finally:
+        db.close()
