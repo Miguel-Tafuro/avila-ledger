@@ -30,8 +30,8 @@
 5. **🍦 Inventario por Sabores & Publicidad Automática WhatsApp:**
    * Variantes con emojis agrupadas por presentación/precio fijo (`Paletas artesanales rellenas`, `Torta helada`, `Bolsa de Hielo` con costo `0.00`, `Refrescos`, `Jugos`).
    * Excluye automáticamente los sabores agotados (`stock = 0`) al generar el mensaje promocional de WhatsApp.
-6. **🔐 Autenticación Privada por Magic Link:**
-   * Acceso sin contraseñas mediante tokens criptográficos SHA-256 de un solo uso y cookies `HttpOnly` JWT.
+6. **🔐 Autenticación Privada por Magic Link + Código PWA:**
+   * Acceso sin contraseñas mediante tokens criptográficos SHA-256 de un solo uso, código de 6 dígitos para PWA instalada en teléfono, envío por **Resend API** o **SMTP (465/587)**, cookies `HttpOnly; Secure` JWT y CLI operativa (`python -m app.cli check | test-email`). Ver guía completa en [docs/DEPLOY_PRODUCCION.md](docs/DEPLOY_PRODUCCION.md).
 
 ---
 

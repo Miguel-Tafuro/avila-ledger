@@ -1,13 +1,13 @@
-# Especificación v1.3 — Ávila Ledger (`avila-ledger`)
+# Especificación v1.4 — Ávila Ledger (`avila-ledger`)
 
 > Documento vivo de arquitectura y reglas de negocio para el Sistema Contable, Tesorería, Inventario y Facturación (**Lomas del Ávila**).
 
 ---
 
-## 1. Alcance de la Versión 1.3 (v1.3) y Roadmap v2
+## 1. Alcance de la Versión 1.4 (v1.4) y Roadmap v2
 
-* **v1 / v1.1 / v1.2 / v1.3 (Entrega actual):**
-  1. Autenticación privada sin contraseña mediante **Magic Link** (`ADMIN_EMAIL` vía `.env`).
+* **v1 / v1.1 / v1.2 / v1.3 / v1.4 (Entrega actual):**
+  1. **Autenticación privada Magic Link + Código PWA de 6 dígitos (v1.4):** acceso sin contraseña mediante enlaces de un solo uso y código numérico de 6 dígitos (pensado para la app PWA instalada en teléfono), con envío vía **Resend API** (HTTPS `443`) o **SMTP** (`STARTTLS 587` / `SSL 465`), múltiples correos administradores (`ADMIN_EMAIL`), rate-limiting anti-spam en producción, ocultación automática de `/docs` en producción y CLI operativa (`python -m app.cli check | test-email | magic-link | generate-secret`). Ver [DEPLOY_PRODUCCION.md](DEPLOY_PRODUCCION.md).
   2. **Tesorería estilo ZendroxTech** con gráfico Donut (**Capital vs. Ganancia** en USD BCV), equivalentes en **Bolívares (Bs.)**, **Euros (€)** y **USDT**, **3 billeteras reales** (`Banco Bs.`, `Efectivo Bs.`, `Efectivo USD`), 5 acciones consolidadas (**Inyección** a Capital o Ganancia, **Retiro** con **desborde automático** `Capital ↔ Ganancia`, **Reinversión** bidireccional `Ganancia ↔ Capital`, **Gasto Operativo** y **Transferencia**), soporte de **montos en N partes** (`Monto total de una` o `En distintas partes` con suma dinámica de 2, 3, 4 o más montos), **Rollback atómico (`↩️`)** en cualquier asiento del Libro Diario y **Libro Diario paginado** (`10/20/50/100` por página) con lupa de búsqueda (cliente, producto, sabor, monto, referencia o billetera), filtro multi-etiqueta y calendario (períodos rápidos y día/rango específico).
   3. **Motor de Tasas BCV & USDT:** scraping oficial de `bcv.org.ve` (capturando la tasa del lunes durante sábados/domingos vía `fecha_valor_bcv`), respaldo con `ve.dolarapi.com`, referencia **USDT** vía Binance P2P y edición manual.
   4. **Facturero Unificado + Delivery + Regalo/Consumo Propio + Directorio de Vecinos (v1.3):** un solo flujo ágil para armar el pedido, elegir el destinatario (vecino guardado, registro rápido inline, **Cliente eventual / Venta rápida**, o **`🎁 Regalo / Propio`**), activar opcionalmente **🛵 Delivery con precio personalizado en USD** (reflejado como línea propia en la factura y 100% ganancia) y seleccionar el perfil de **Pago Móvil**. Incluye **Directorio de Vecinos** en la pestaña Fiados para buscar, crear y editar nombre, teléfono, casa/apto y notas; además de **anulación rápida (`↩️`)** de facturas abiertas sin cobros (restaurando stock). En modo **Regalo / Propio**, se descuenta el stock y el costo pasa automáticamente de **Ganancia → Capital** sin mover billeteras reales.
