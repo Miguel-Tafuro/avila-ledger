@@ -348,7 +348,7 @@ class BalanceTesoreriaResponse(BaseModel):
 class MovimientoTesoreriaCreate(BaseModel):
     tipo_movimiento: str = Field(
         ...,
-        pattern="^(reinversion_ganancia|retiro_ganancia|retiro_capital|inyeccion_capital|gasto_operativo|transferencia_cuentas)$",
+        pattern="^(reinversion_ganancia|capital_a_ganancia|retiro_ganancia|retiro_capital|inyeccion_capital|inyeccion_ganancia|gasto_operativo|transferencia_cuentas)$",
     )
     id_cuenta_origen: Optional[int] = None
     id_cuenta_destino: Optional[int] = None

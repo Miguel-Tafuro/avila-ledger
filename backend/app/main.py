@@ -626,17 +626,22 @@ def reponer_inventario(
         tasa = rates.get_latest_rate(db)
         tasa_usd = Decimal(str(tasa.tasa_usd_bcv))
         usd_eq = accounting.native_to_usd(monto_total, billetera.moneda, tasa_usd)
+        # Calcular desborde automático ANTES de mutar el saldo de la billetera
+        imp_cap, imp_gan, desborde_usd = accounting.calcular_impacto_salida_con_desborde(
+            db, usd_eq, datos.afecta_a, tasa_usd
+        )
         billetera.saldo_actual = accounting.q2(Decimal(str(billetera.saldo_actual)) - monto_total)
 
-        imp_cap = -usd_eq if datos.afecta_a == "capital" else accounting.ZERO
-        imp_gan = -usd_eq if datos.afecta_a == "ganancia" else accounting.ZERO
-
-        sufijo_com = (
-            f" [{monto_base:.2f} + {comision:.2f} com. = {monto_total:.2f} {billetera.moneda}]"
-            if comision > accounting.ZERO
-            else ""
-        )
-        concepto = f"Compra lote +{total_unidades} {resumen_prod} ({resumen_sab}){sufijo_com}"[:255]
+        sufijos = []
+        if comision > accounting.ZERO:
+            sufijos.append(f"{monto_base:.2f} + {comision:.2f} com. = {monto_total:.2f} {billetera.moneda}")
+        if desborde_usd > accounting.ZERO:
+            if datos.afecta_a == "ganancia":
+                sufijos.append(f"Gan -${abs(imp_gan):.2f} + desborde Cap -${abs(imp_cap):.2f}")
+            else:
+                sufijos.append(f"Cap -${abs(imp_cap):.2f} + desborde Gan -${abs(imp_gan):.2f}")
+        sufijo_txt = f" [{' | '.join(sufijos)}]" if sufijos else ""
+        concepto = f"Compra lote +{total_unidades} {resumen_prod} ({resumen_sab}){sufijo_txt}"[:255]
 
         db.add(
             models.TransaccionLibroDiario(

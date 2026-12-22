@@ -499,20 +499,65 @@ def pagar_cuenta_vecino(
     )
 
 
+def _calcular_saldos_liquidos_actuales(db: Session, tasa_usd: Decimal) -> Tuple[Decimal, Decimal]:
+    """Calcula (capital_liquido_usd, ganancia_liquida_usd) disponibles antes de registrar una salida."""
+    cuentas = db.query(models.CuentaFinanciera).filter_by(activa=True).all()
+    liquidez_total_usd = q2(
+        sum(native_to_usd(q2(c.saldo_actual), c.moneda, tasa_usd) for c in cuentas)
+    )
+    cap_nom = q2(db.query(func.coalesce(func.sum(models.TransaccionLibroDiario.impacto_capital), 0)).scalar() or 0)
+    capital_base = max(ZERO, cap_nom)
+    capital_liquido_usd = min(capital_base, liquidez_total_usd)
+    ganancia_liquida_usd = max(ZERO, q2(liquidez_total_usd - capital_liquido_usd))
+    return capital_liquido_usd, ganancia_liquida_usd
+
+
+def calcular_impacto_salida_con_desborde(
+    db: Session,
+    usd_eq: Decimal,
+    origen_preferido: str,
+    tasa_usd: Decimal,
+) -> Tuple[Decimal, Decimal, Decimal]:
+    """
+    Descuenta `usd_eq` primero del fondo preferido ('capital' o 'ganancia').
+    Si el monto excede lo disponible en ese fondo, el excedente se descuenta
+    automáticamente del otro fondo para reflejar con exactitud de dónde salió el dinero.
+    Retorna (impacto_capital, impacto_ganancia, monto_desborde_usd).
+    """
+    cap_disp, gan_disp = _calcular_saldos_liquidos_actuales(db, tasa_usd)
+    monto = q2(usd_eq)
+
+    if origen_preferido == "ganancia":
+        desde_gan = min(monto, gan_disp)
+        desborde = q2(monto - desde_gan)
+        imp_gan = ZERO if desde_gan == ZERO else -desde_gan
+        imp_cap = ZERO if desborde == ZERO else -desborde
+        return imp_cap, imp_gan, desborde
+
+    desde_cap = min(monto, cap_disp)
+    desborde = q2(monto - desde_cap)
+    imp_cap = ZERO if desde_cap == ZERO else -desde_cap
+    imp_gan = ZERO if desborde == ZERO else -desborde
+    return imp_cap, imp_gan, desborde
+
+
 def registrar_movimiento_tesoreria(db: Session, datos: schemas.MovimientoTesoreriaCreate) -> dict:
     tasa = get_latest_rate(db)
     tasa_usd = Decimal(str(tasa.tasa_usd_bcv))
     monto = q2(datos.monto)
 
-    if datos.tipo_movimiento == "reinversion_ganancia":
+    if datos.tipo_movimiento in ("reinversion_ganancia", "capital_a_ganancia"):
+        es_reinv = datos.tipo_movimiento == "reinversion_ganancia"
+        imp_cap = monto if es_reinv else -monto
+        imp_gan = -monto if es_reinv else monto
         asiento = models.TransaccionLibroDiario(
-            tipo_movimiento="reinversion_ganancia",
+            tipo_movimiento=datos.tipo_movimiento,
             moneda_operacion="USD",
             monto_moneda_cuenta=monto,
             tasa_bcv_aplicada=tasa_usd,
             monto_usd_equivalente=monto,
-            impacto_capital=monto,
-            impacto_ganancia=-monto,
+            impacto_capital=imp_cap,
+            impacto_ganancia=imp_gan,
             concepto=datos.concepto,
             referencia_pago=datos.referencia_pago,
             notas=datos.notas,
@@ -520,7 +565,12 @@ def registrar_movimiento_tesoreria(db: Session, datos: schemas.MovimientoTesorer
         db.add(asiento)
         db.commit()
         db.refresh(asiento)
-        return {"message": f"Reinversión de ${monto:.2f} (Ganancia → Capital) registrada.", "id_transaccion": asiento.id}
+        msg = (
+            f"Reinversión de ${monto:.2f} (Ganancia → Capital) registrada."
+            if es_reinv
+            else f"Reclasificación de ${monto:.2f} (Capital → Ganancia) registrada."
+        )
+        return {"message": msg, "id_transaccion": asiento.id}
 
     if datos.tipo_movimiento in ("retiro_ganancia", "retiro_capital", "gasto_operativo"):
         if not datos.id_cuenta_origen:
@@ -539,19 +589,32 @@ def registrar_movimiento_tesoreria(db: Session, datos: schemas.MovimientoTesorer
         if Decimal(str(cuenta.saldo_actual)) < monto_total:
             raise HTTPException(status_code=400, detail=f"Saldo insuficiente en {cuenta.nombre}.")
 
-        cuenta.saldo_actual = q2(Decimal(str(cuenta.saldo_actual)) - monto_total)
         usd_eq = native_to_usd(monto_total, cuenta.moneda, tasa_usd)
+        origen_pref = (
+            "ganancia"
+            if (
+                datos.tipo_movimiento == "retiro_ganancia"
+                or (datos.tipo_movimiento == "gasto_operativo" and datos.afecta_a == "ganancia")
+            )
+            else "capital"
+        )
+        # Calcular desborde ANTES de mutar el saldo de la billetera
+        imp_cap, imp_gan, desborde_usd = calcular_impacto_salida_con_desborde(db, usd_eq, origen_pref, tasa_usd)
 
-        if datos.tipo_movimiento == "retiro_ganancia" or (
-            datos.tipo_movimiento == "gasto_operativo" and datos.afecta_a == "ganancia"
-        ):
-            imp_cap, imp_gan = ZERO, -usd_eq
-        else:
-            imp_cap, imp_gan = -usd_eq, ZERO
+        cuenta.saldo_actual = q2(Decimal(str(cuenta.saldo_actual)) - monto_total)
+
+        sufijos = []
+        if comision > ZERO:
+            sufijos.append(f"{monto:.2f} + {comision:.2f} com. = {monto_total:.2f} {cuenta.moneda}")
+        if desborde_usd > ZERO:
+            if origen_pref == "ganancia":
+                sufijos.append(f"Gan -${abs(imp_gan):.2f} + desborde Cap -${abs(imp_cap):.2f}")
+            else:
+                sufijos.append(f"Cap -${abs(imp_cap):.2f} + desborde Gan -${abs(imp_gan):.2f}")
 
         concepto_final = (
-            f"{datos.concepto} ({monto:.2f} + {comision:.2f} com. = {monto_total:.2f} {cuenta.moneda})"[:255]
-            if comision > ZERO
+            f"{datos.concepto} ({' | '.join(sufijos)})"[:255]
+            if sufijos
             else datos.concepto
         )
 
@@ -571,17 +634,27 @@ def registrar_movimiento_tesoreria(db: Session, datos: schemas.MovimientoTesorer
         db.add(asiento)
         db.commit()
         db.refresh(asiento)
+
+        if desborde_usd > ZERO:
+            msg_out = (
+                f"Retiro registrado con desborde automático: "
+                f"Gan -${abs(imp_gan):.2f} y Cap -${abs(imp_cap):.2f}."
+            )
+        elif comision > ZERO:
+            msg_out = f"Operación registrada ({monto:.2f} + {comision:.2f} com. = {monto_total:.2f} {cuenta.moneda})."
+        else:
+            msg_out = "Operación registrada en el Libro Diario."
+
         return {
-            "message": (
-                f"Operación registrada ({monto:.2f} + {comision:.2f} com. = {monto_total:.2f} {cuenta.moneda})."
-                if comision > ZERO
-                else "Operación registrada en el Libro Diario."
-            ),
+            "message": msg_out,
             "id_transaccion": asiento.id,
             "monto_total_moneda_cuenta": float(monto_total),
+            "impacto_capital_usd": float(imp_cap),
+            "impacto_ganancia_usd": float(imp_gan),
+            "desborde_usd": float(desborde_usd),
         }
 
-    if datos.tipo_movimiento == "inyeccion_capital":
+    if datos.tipo_movimiento in ("inyeccion_capital", "inyeccion_ganancia"):
         if not datos.id_cuenta_destino:
             raise HTTPException(status_code=400, detail="Selecciona la billetera destino.")
         cuenta = db.query(models.CuentaFinanciera).filter_by(id=datos.id_cuenta_destino).with_for_update().first()
@@ -590,16 +663,17 @@ def registrar_movimiento_tesoreria(db: Session, datos: schemas.MovimientoTesorer
 
         cuenta.saldo_actual = q2(Decimal(str(cuenta.saldo_actual)) + monto)
         usd_eq = native_to_usd(monto, cuenta.moneda, tasa_usd)
+        es_cap = datos.tipo_movimiento == "inyeccion_capital"
 
         asiento = models.TransaccionLibroDiario(
-            tipo_movimiento="inyeccion_capital",
+            tipo_movimiento=datos.tipo_movimiento,
             id_cuenta_destino=cuenta.id,
             moneda_operacion=cuenta.moneda,
             monto_moneda_cuenta=monto,
             tasa_bcv_aplicada=tasa_usd,
             monto_usd_equivalente=usd_eq,
-            impacto_capital=usd_eq,
-            impacto_ganancia=ZERO,
+            impacto_capital=usd_eq if es_cap else ZERO,
+            impacto_ganancia=ZERO if es_cap else usd_eq,
             concepto=datos.concepto,
             referencia_pago=datos.referencia_pago,
             notas=datos.notas,
@@ -607,7 +681,8 @@ def registrar_movimiento_tesoreria(db: Session, datos: schemas.MovimientoTesorer
         db.add(asiento)
         db.commit()
         db.refresh(asiento)
-        return {"message": f"Inyección de capital (+${usd_eq:.2f}) registrada.", "id_transaccion": asiento.id}
+        destino_txt = "capital" if es_cap else "ganancia"
+        return {"message": f"Ingreso a {destino_txt} (+${usd_eq:.2f}) registrado.", "id_transaccion": asiento.id}
 
     if datos.tipo_movimiento == "transferencia_cuentas":
         if not datos.id_cuenta_origen or not datos.id_cuenta_destino:
