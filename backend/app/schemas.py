@@ -336,6 +336,7 @@ class BalanceTesoreriaResponse(BaseModel):
     capital_nominal_usd: float
     ganancia_nominal_usd: float
     ajuste_cambiario_usd: float
+    tasa_usd_bcv_anterior: Optional[float] = None
     valor_costo_inventario_usd: float
     valor_venta_inventario_usd: float
     fiados_por_cobrar_usd: float

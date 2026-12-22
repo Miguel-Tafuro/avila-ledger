@@ -666,3 +666,81 @@ def test_factura_con_delivery_personalizado_y_ganancia_100_porciento(client):
     assert pago.status_code == 200
     assert pago.json()["impacto_capital_usd"] == 0.90
     assert pago.json()["impacto_ganancia_usd"] == 2.20
+
+
+def test_efecto_cambiario_es_diario_y_no_acumula_historico(client):
+    from datetime import datetime, timedelta, timezone
+    from app import models
+
+    # Simular historial de 3 días: hace 2 días (50), ayer (80), hoy (100)
+    db = SessionLocal()
+    try:
+        now = datetime.now(timezone.utc)
+        hace_2_dias = now - timedelta(days=2)
+        ayer = now - timedelta(days=1)
+
+        db.add(
+            models.TasaCambio(
+                fecha_valor_bcv=hace_2_dias.date(),
+                tasa_usd_bcv=Decimal("50.0000"),
+                tasa_eur_bcv=Decimal("54.0000"),
+                fuente="bcv_oficial",
+                es_manual=False,
+                creado_en=hace_2_dias,
+            )
+        )
+        db.add(
+            models.TasaCambio(
+                fecha_valor_bcv=ayer.date(),
+                tasa_usd_bcv=Decimal("80.0000"),
+                tasa_eur_bcv=Decimal("86.0000"),
+                fuente="bcv_oficial",
+                es_manual=False,
+                creado_en=ayer,
+            )
+        )
+        banco = db.query(models.CuentaFinanciera).filter_by(tipo="banco_ves").first()
+        banco.saldo_actual = Decimal("10000.00")
+        db.add(
+            models.TransaccionLibroDiario(
+                fecha=hace_2_dias,
+                tipo_movimiento="inyeccion_capital",
+                id_cuenta_destino=banco.id,
+                moneda_operacion="VES",
+                monto_moneda_cuenta=Decimal("10000.00"),
+                tasa_bcv_aplicada=Decimal("50.0000"),
+                monto_usd_equivalente=Decimal("200.00"),
+                impacto_capital=Decimal("200.00"),
+                impacto_ganancia=Decimal("0.00"),
+                concepto="Capital hace 2 días",
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    # Hoy la tasa sube de 80 (ayer) a 100 (hoy):
+    # Históricamente 10.000 Bs pasaron de $200 a $100 (-$100), pero el efecto DIARIO (80 -> 100) es -$25.00 exactos
+    client.put("/api/admin/tasas/manual", json={"tasa_usd_bcv": 100, "tasa_eur_bcv": 108})
+    bal = client.get("/api/admin/tesoreria/balance").json()
+    assert bal["tasa_usd_bcv_anterior"] == 80.0
+    assert bal["ajuste_cambiario_usd"] == -25.0  # (10000/100 = 100) - (10000/80 = 125)
+
+    # Ingresar 5.000 Bs adicionales HOY a tasa 100 NO debe alterar la pérdida diaria (-$25.00)
+    banco_id = next(c["id"] for c in bal["cuentas"] if c["tipo"] == "banco_ves")
+    client.post(
+        "/api/admin/tesoreria/movimientos",
+        json={
+            "tipo_movimiento": "inyeccion_capital",
+            "id_cuenta_destino": banco_id,
+            "monto": 5000.00,
+            "concepto": "Ingreso hoy a tasa de hoy",
+        },
+    )
+    bal_after = client.get("/api/admin/tesoreria/balance").json()
+    assert bal_after["ajuste_cambiario_usd"] == -25.0
+
+    # Si hoy la tasa vuelve a ser igual a la de ayer (80 -> 80), el efecto diario es 0.00
+    client.put("/api/admin/tasas/manual", json={"tasa_usd_bcv": 80, "tasa_eur_bcv": 86})
+    bal_same = client.get("/api/admin/tesoreria/balance").json()
+    assert bal_same["ajuste_cambiario_usd"] == 0.0

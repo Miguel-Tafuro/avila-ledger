@@ -103,7 +103,11 @@ export default function DonutCapitalGanancia({ balance }) {
 
         {Math.abs(Number(balance?.ajuste_cambiario_usd || 0)) >= 0.01 && (
           <p className="text-[11px] text-amber-300/90">
-            Efecto cambiario acumulado por Bs. guardados:{" "}
+            Efecto cambiario de hoy
+            {balance?.tasa_usd_bcv_anterior
+              ? ` (BCV ${Number(balance.tasa_usd_bcv_anterior).toFixed(2)} → ${Number(balance.tasa_usd_bcv).toFixed(2)})`
+              : ""}
+            :{" "}
             <strong className="font-mono">
               {Number(balance.ajuste_cambiario_usd) > 0 ? "+" : ""}
               {formatUsd(balance.ajuste_cambiario_usd)}

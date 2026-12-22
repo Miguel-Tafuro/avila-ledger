@@ -8,7 +8,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
 
 from .. import models, schemas
-from .rates import get_latest_rate
+from .rates import CARACAS_TZ, get_latest_rate, today_caracas
 
 ZERO = Decimal("0.00")
 CENT = Decimal("0.01")
@@ -668,6 +668,103 @@ def registrar_movimiento_tesoreria(db: Session, datos: schemas.MovimientoTesorer
     raise HTTPException(status_code=400, detail="Tipo de movimiento inválido.")
 
 
+def _as_utc(dt: datetime | None) -> datetime:
+    if dt is None:
+        return datetime.now(timezone.utc)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _calcular_efecto_cambiario_diario(
+    db: Session,
+    tasa_actual: models.TasaCambio,
+    cuentas: List[models.CuentaFinanciera],
+) -> Tuple[Decimal, Decimal | None]:
+    """
+    Calcula únicamente el efecto cambiario diario (tasa BCV del día anterior → tasa BCV actual)
+    sobre los Bolívares que ya se mantenían antes del cambio de tasa de hoy.
+    """
+    tasa_hoy_usd = Decimal(str(tasa_actual.tasa_usd_bcv))
+    hoy = today_caracas()
+    inicio_hoy_utc = datetime(hoy.year, hoy.month, hoy.day, tzinfo=CARACAS_TZ).astimezone(timezone.utc)
+
+    tasas_reales = (
+        db.query(models.TasaCambio)
+        .filter(~models.TasaCambio.fuente.in_(["semilla_inicial", "inicial"]))
+        .order_by(models.TasaCambio.id.desc())
+        .limit(60)
+        .all()
+    )
+    if not tasas_reales:
+        return ZERO, None
+
+    tasas_antes_de_hoy = [r for r in tasas_reales if _as_utc(r.creado_en) < inicio_hoy_utc]
+    tasa_anterior_row = tasas_antes_de_hoy[0] if tasas_antes_de_hoy else None
+
+    if tasa_anterior_row is not None:
+        tasa_ant_usd = Decimal(str(tasa_anterior_row.tasa_usd_bcv))
+        if tasa_ant_usd == tasa_hoy_usd:
+            return ZERO, tasa_ant_usd
+        # Primer instante de hoy en que cambió la tasa respecto al cierre del día anterior
+        cambios_hoy = [
+            r
+            for r in tasas_reales
+            if _as_utc(r.creado_en) >= inicio_hoy_utc and Decimal(str(r.tasa_usd_bcv)) != tasa_ant_usd
+        ]
+        cutoff_utc = min(_as_utc(r.creado_en) for r in cambios_hoy) if cambios_hoy else _as_utc(tasa_actual.creado_en)
+    else:
+        # Mismo primer día de uso: solo si hubo una tasa real distinta anterior a la actual
+        prev_hoy = next(
+            (r for r in tasas_reales if r.id < tasa_actual.id and Decimal(str(r.tasa_usd_bcv)) != tasa_hoy_usd),
+            None,
+        )
+        if not prev_hoy:
+            return ZERO, None
+        tasa_ant_usd = Decimal(str(prev_hoy.tasa_usd_bcv))
+        cutoff_utc = _as_utc(tasa_actual.creado_en)
+
+    ves_wallet_ids = {c.id for c in cuentas if c.moneda == "VES"}
+    saldo_ves_actual = q2(sum(Decimal(str(c.saldo_actual)) for c in cuentas if c.moneda == "VES"))
+
+    # Reconstruir los Bs. que ya existían antes del cambio de tasa de hoy (restando flujos ya operados a la tasa nueva)
+    txs_recientes = (
+        db.query(models.TransaccionLibroDiario)
+        .order_by(models.TransaccionLibroDiario.id.desc())
+        .limit(500)
+        .all()
+    )
+    saldo_ves_base = saldo_ves_actual
+    for tx in txs_recientes:
+        tx_utc = _as_utc(tx.fecha)
+        if tx_utc < cutoff_utc:
+            continue
+        tasa_tx = Decimal(str(tx.tasa_bcv_aplicada))
+        if tasa_tx == tasa_ant_usd:
+            continue
+
+        orig_ves = tx.id_cuenta_origen in ves_wallet_ids
+        dest_ves = tx.id_cuenta_destino in ves_wallet_ids
+        monto_tx = q2(tx.monto_moneda_cuenta)
+
+        if dest_ves and not orig_ves:
+            if tx.tipo_movimiento == "transferencia_cuentas" and tx.moneda_operacion == "USD":
+                ves_agregado = q2(Decimal(str(tx.monto_usd_equivalente)) * tasa_tx)
+                saldo_ves_base = q2(saldo_ves_base - ves_agregado)
+            else:
+                saldo_ves_base = q2(saldo_ves_base - monto_tx)
+        elif orig_ves and not dest_ves:
+            saldo_ves_base = q2(saldo_ves_base + monto_tx)
+
+    saldo_ves_base = max(ZERO, saldo_ves_base)
+    if saldo_ves_base <= ZERO:
+        return ZERO, tasa_ant_usd
+
+    usd_ayer = native_to_usd(saldo_ves_base, "VES", tasa_ant_usd)
+    usd_hoy = native_to_usd(saldo_ves_base, "VES", tasa_hoy_usd)
+    return q2(usd_hoy - usd_ayer), tasa_ant_usd
+
+
 def calcular_balance_tesoreria(db: Session) -> schemas.BalanceTesoreriaResponse:
     tasa = get_latest_rate(db)
     tasa_usd = Decimal(str(tasa.tasa_usd_bcv))
@@ -706,7 +803,7 @@ def calcular_balance_tesoreria(db: Session) -> schemas.BalanceTesoreriaResponse:
     capital_base = max(ZERO, cap_nom)
     capital_liquido_usd = min(capital_base, liquidez_total_usd)
     ganancia_liquida_usd = max(ZERO, q2(liquidez_total_usd - capital_liquido_usd))
-    ajuste_cambiario_usd = q2(liquidez_total_usd - (cap_nom + gan_nom))
+    ajuste_cambiario_usd, tasa_ant_usd = _calcular_efecto_cambiario_diario(db, tasa, cuentas)
 
     inv_rows = (
         db.query(
@@ -743,6 +840,7 @@ def calcular_balance_tesoreria(db: Session) -> schemas.BalanceTesoreriaResponse:
         capital_nominal_usd=float(cap_nom),
         ganancia_nominal_usd=float(gan_nom),
         ajuste_cambiario_usd=float(ajuste_cambiario_usd),
+        tasa_usd_bcv_anterior=float(tasa_ant_usd) if tasa_ant_usd is not None else None,
         valor_costo_inventario_usd=float(valor_costo_inv),
         valor_venta_inventario_usd=float(valor_venta_inv),
         fiados_por_cobrar_usd=float(fiados_usd),
