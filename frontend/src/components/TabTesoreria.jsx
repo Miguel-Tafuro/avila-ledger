@@ -4,7 +4,6 @@ import {
   Calendar,
   ChevronLeft,
   ChevronRight,
-  DollarSign,
   Landmark,
   MinusCircle,
   Package,
@@ -35,10 +34,12 @@ const TIPO_LABELS = {
   venta_contado: { label: "Venta", cls: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30" },
   compra_inventario: { label: "Compra lote", cls: "bg-indigo-500/15 text-indigo-300 border-indigo-500/30" },
   consumo_propio: { label: "Regalo / Propio", cls: "bg-pink-500/15 text-pink-300 border-pink-500/30" },
-  inyeccion_capital: { label: "Inyección", cls: "bg-blue-500/15 text-blue-300 border-blue-500/30" },
+  inyeccion_capital: { label: "Ingreso cap.", cls: "bg-blue-500/15 text-blue-300 border-blue-500/30" },
+  inyeccion_ganancia: { label: "Ingreso gan.", cls: "bg-teal-500/15 text-teal-300 border-teal-500/30" },
   retiro_capital: { label: "Retiro cap.", cls: "bg-rose-500/15 text-rose-300 border-rose-500/30" },
   retiro_ganancia: { label: "Retiro gan.", cls: "bg-amber-500/15 text-amber-300 border-amber-500/30" },
   reinversion_ganancia: { label: "Reinversión", cls: "bg-sky-500/15 text-sky-300 border-sky-500/30" },
+  capital_a_ganancia: { label: "Cap. → Gan.", cls: "bg-cyan-500/15 text-cyan-300 border-cyan-500/30" },
   gasto_operativo: { label: "Gasto", cls: "bg-orange-500/15 text-orange-300 border-orange-500/30" },
   transferencia_cuentas: { label: "Transferencia", cls: "bg-purple-500/15 text-purple-300 border-purple-500/30" }
 };
@@ -162,32 +163,25 @@ export default function TabTesoreria({ balance, ledgerRefreshKey, onCrearMovimie
 
   const acciones = [
     {
-      id: "inyeccion_capital",
-      titulo: "Inyección Capital",
-      sub: "Aporte a billetera",
+      id: "inyeccion",
+      titulo: "Inyección",
+      sub: "Capital o Ganancia",
       icon: PlusCircle,
       color: "text-emerald-400"
     },
     {
-      id: "retiro_capital",
-      titulo: "Retiro Capital",
-      sub: "Salida fondo base",
+      id: "retiro",
+      titulo: "Retiro",
+      sub: "Capital o Ganancia",
       icon: MinusCircle,
       color: "text-rose-400"
     },
     {
-      id: "reinversion_ganancia",
+      id: "reinversion",
       titulo: "Reinversión",
-      sub: "Ganancia → Capital",
+      sub: "Ganancia ↔ Capital",
       icon: TrendingUp,
       color: "text-blue-400"
-    },
-    {
-      id: "retiro_ganancia",
-      titulo: "Retiro Ganancias",
-      sub: "Utilidad del dueño",
-      icon: DollarSign,
-      color: "text-emerald-400"
     },
     {
       id: "gasto_operativo",
@@ -201,7 +195,8 @@ export default function TabTesoreria({ balance, ledgerRefreshKey, onCrearMovimie
       titulo: "Transferencia",
       sub: "Entre billeteras",
       icon: ArrowRightLeft,
-      color: "text-purple-400"
+      color: "text-purple-400",
+      spanMobile: true
     }
   ];
 
@@ -285,7 +280,9 @@ export default function TabTesoreria({ balance, ledgerRefreshKey, onCrearMovimie
                   key={ac.id}
                   type="button"
                   onClick={() => setTipoModal(ac.id)}
-                  className="p-3 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-xl text-left transition min-h-[76px]"
+                  className={`p-3 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-xl text-left transition min-h-[76px] ${
+                    ac.spanMobile ? "col-span-2 sm:col-span-1" : ""
+                  }`}
                 >
                   <Icon className={`w-4 h-4 ${ac.color} mb-1`} />
                   <p className="text-xs font-bold text-white">{ac.titulo}</p>
@@ -594,6 +591,8 @@ export default function TabTesoreria({ balance, ledgerRefreshKey, onCrearMovimie
         tipoMovimiento={tipoModal}
         cuentas={balance?.cuentas || []}
         tasaUsdBcv={balance?.tasa_usd_bcv || 1}
+        capitalDisponibleUsd={balance?.capital_liquido_usd || 0}
+        gananciaDisponibleUsd={balance?.ganancia_liquida_usd || 0}
         onConfirm={handleConfirm}
         loading={loading}
       />

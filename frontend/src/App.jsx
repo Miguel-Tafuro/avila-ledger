@@ -117,7 +117,8 @@ export default function App() {
     try {
       const res = await fn();
       await loadAll();
-      if (successMsg) notify(successMsg);
+      const toastMsg = typeof successMsg === "function" ? successMsg(res) : successMsg;
+      if (toastMsg) notify(toastMsg);
       return res ?? true;
     } catch (err) {
       notify(err.message, "err");
@@ -227,7 +228,7 @@ export default function App() {
                     method: "POST",
                     body: JSON.stringify(payload)
                   }),
-                "Operación contable registrada."
+                (res) => res?.message || "Operación contable registrada."
               )
             }
           />
@@ -316,6 +317,8 @@ export default function App() {
             productos={productos}
             cuentas={balance?.cuentas || []}
             tasaUsdBcv={tasa?.tasa_usd_bcv || 1}
+            capitalDisponibleUsd={balance?.capital_liquido_usd || 0}
+            gananciaDisponibleUsd={balance?.ganancia_liquida_usd || 0}
             publicidad={publicidad}
             configWs={configWs}
             pagosMoviles={pagosMoviles}

@@ -1,12 +1,12 @@
 import React, { useEffect, useState } from "react";
-import { X, ArrowRightLeft } from "lucide-react";
+import { AlertCircle, ArrowRightLeft, X } from "lucide-react";
+import { formatUsd } from "../api";
 
 const TITULOS_MOVIMIENTO = {
-  reinversion_ganancia: "Reinversión (Ganancia → Capital)",
-  retiro_ganancia: "Retiro de Ganancias",
-  retiro_capital: "Retiro de Capital de Trabajo",
-  inyeccion_capital: "Inyección / Aporte de Capital",
-  gasto_operativo: "Gasto Operativo (Bolsas, Hielo, etc.)",
+  inyeccion: "Inyección / Ingreso de Dinero",
+  retiro: "Retiro de Dinero",
+  reinversion: "Reinversión / Reclasificación",
+  gasto_operativo: "Gasto Operativo (Bolsas, Insumos, etc.)",
   transferencia_cuentas: "Transferencia entre Billeteras"
 };
 
@@ -16,10 +16,13 @@ export default function ModalMovimientoTesoreria({
   tipoMovimiento,
   cuentas,
   tasaUsdBcv,
+  capitalDisponibleUsd = 0,
+  gananciaDisponibleUsd = 0,
   onConfirm,
   loading
 }) {
   const [dosPartes, setDosPartes] = useState(false);
+  const [direccionReinv, setDireccionReinv] = useState("ganancia_a_capital"); // 'ganancia_a_capital' | 'capital_a_ganancia'
   const [form, setForm] = useState({
     monto: "",
     monto_comision: "",
@@ -34,13 +37,14 @@ export default function ModalMovimientoTesoreria({
   useEffect(() => {
     if (isOpen) {
       setDosPartes(false);
+      setDireccionReinv("ganancia_a_capital");
       setForm({
         monto: "",
         monto_comision: "",
         monto_destino: "",
         id_cuenta_origen: "",
         id_cuenta_destino: "",
-        afecta_a: "capital",
+        afecta_a: tipoMovimiento === "retiro" ? "capital" : "capital",
         concepto: "",
         referencia_pago: ""
       });
@@ -49,20 +53,15 @@ export default function ModalMovimientoTesoreria({
 
   if (!isOpen) return null;
 
-  const requiereOrigen = [
-    "retiro_ganancia",
-    "retiro_capital",
-    "gasto_operativo",
-    "transferencia_cuentas"
-  ].includes(tipoMovimiento);
-
-  const requiereDestino = ["transferencia_cuentas", "inyeccion_capital"].includes(tipoMovimiento);
+  const requiereOrigen = ["retiro", "gasto_operativo", "transferencia_cuentas"].includes(tipoMovimiento);
+  const requiereDestino = ["transferencia_cuentas", "inyeccion"].includes(tipoMovimiento);
+  const permiteDosPartes = ["retiro", "gasto_operativo"].includes(tipoMovimiento);
 
   const cuentaOrigenObj = cuentas.find((c) => String(c.id) === String(form.id_cuenta_origen));
   const cuentaDestinoObj = cuentas.find((c) => String(c.id) === String(form.id_cuenta_destino));
 
   const etiquetaMoneda =
-    tipoMovimiento === "reinversion_ganancia"
+    tipoMovimiento === "reinversion"
       ? "USD ($)"
       : cuentaOrigenObj
       ? cuentaOrigenObj.moneda
@@ -70,15 +69,65 @@ export default function ModalMovimientoTesoreria({
       ? cuentaDestinoObj.moneda
       : "Moneda de la billetera";
 
-  const permiteDosPartes = ["retiro_capital", "gasto_operativo", "retiro_ganancia"].includes(tipoMovimiento);
+  const tasa = Number(tasaUsdBcv || 1);
   const montoBaseNum = parseFloat(form.monto) || 0;
   const montoComNum = dosPartes && permiteDosPartes ? parseFloat(form.monto_comision) || 0 : 0;
   const montoTotalSumado = montoBaseNum + montoComNum;
 
+  const monedaSalida = cuentaOrigenObj?.moneda || "USD";
+  const montoSalidaUsd =
+    requiereOrigen && montoTotalSumado > 0
+      ? monedaSalida === "USD"
+        ? montoTotalSumado
+        : montoTotalSumado / tasa
+      : 0;
+
+  const capDisp = Math.max(0, Number(capitalDisponibleUsd || 0));
+  const ganDisp = Math.max(0, Number(gananciaDisponibleUsd || 0));
+
+  // Previsualización en vivo de desborde automático para retiros y gastos operativos
+  let desbordeInfo = null;
+  if (["retiro", "gasto_operativo"].includes(tipoMovimiento) && montoSalidaUsd > 0.005) {
+    if (form.afecta_a === "ganancia" && montoSalidaUsd > ganDisp + 0.005) {
+      const desdeGan = Math.min(montoSalidaUsd, ganDisp);
+      const extraCap = Math.max(0, montoSalidaUsd - desdeGan);
+      desbordeInfo = {
+        origenNombre: "Ganancia",
+        otroNombre: "Capital",
+        disponible: ganDisp,
+        desdeOrigen: desdeGan,
+        desdeOtro: extraCap
+      };
+    } else if (form.afecta_a === "capital" && montoSalidaUsd > capDisp + 0.005) {
+      const desdeCap = Math.min(montoSalidaUsd, capDisp);
+      const extraGan = Math.max(0, montoSalidaUsd - desdeCap);
+      desbordeInfo = {
+        origenNombre: "Capital",
+        otroNombre: "Ganancia",
+        disponible: capDisp,
+        desdeOrigen: desdeCap,
+        desdeOtro: extraGan
+      };
+    }
+  }
+
+  const resolveTipoPayload = () => {
+    if (tipoMovimiento === "inyeccion") {
+      return form.afecta_a === "ganancia" ? "inyeccion_ganancia" : "inyeccion_capital";
+    }
+    if (tipoMovimiento === "retiro") {
+      return form.afecta_a === "ganancia" ? "retiro_ganancia" : "retiro_capital";
+    }
+    if (tipoMovimiento === "reinversion") {
+      return direccionReinv === "capital_a_ganancia" ? "capital_a_ganancia" : "reinversion_ganancia";
+    }
+    return tipoMovimiento;
+  };
+
   const handleSubmit = (e) => {
     e.preventDefault();
     onConfirm({
-      tipo_movimiento: tipoMovimiento,
+      tipo_movimiento: resolveTipoPayload(),
       id_cuenta_origen: form.id_cuenta_origen ? Number(form.id_cuenta_origen) : null,
       id_cuenta_destino: form.id_cuenta_destino ? Number(form.id_cuenta_destino) : null,
       monto: parseFloat(form.monto),
@@ -107,6 +156,107 @@ export default function ModalMovimientoTesoreria({
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-3 text-xs">
+          {/* Selector de dirección en Reinversión / Reclasificación */}
+          {tipoMovimiento === "reinversion" && (
+            <div className="space-y-1.5">
+              <label className="block text-slate-400">Dirección del traslado (sin mover billeteras) *</label>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setDireccionReinv("ganancia_a_capital")}
+                  className={`py-2.5 px-2.5 rounded-xl border text-left min-h-[52px] ${
+                    direccionReinv === "ganancia_a_capital"
+                      ? "bg-blue-600/25 border-blue-500 text-blue-100"
+                      : "bg-slate-800 border-slate-700 text-slate-400"
+                  }`}
+                >
+                  <span className="block font-bold text-xs">Ganancia → Capital</span>
+                  <span className="block text-[10px] opacity-80 font-mono">Disp: {formatUsd(ganDisp)}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDireccionReinv("capital_a_ganancia")}
+                  className={`py-2.5 px-2.5 rounded-xl border text-left min-h-[52px] ${
+                    direccionReinv === "capital_a_ganancia"
+                      ? "bg-emerald-600/25 border-emerald-500 text-emerald-100"
+                      : "bg-slate-800 border-slate-700 text-slate-400"
+                  }`}
+                >
+                  <span className="block font-bold text-xs">Capital → Ganancia</span>
+                  <span className="block text-[10px] opacity-80 font-mono">Disp: {formatUsd(capDisp)}</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Selector de fondo destino en Inyección */}
+          {tipoMovimiento === "inyeccion" && (
+            <div className="space-y-1.5">
+              <label className="block text-slate-400">¿A qué fondo entra este dinero? *</label>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setForm({ ...form, afecta_a: "capital" })}
+                  className={`py-2.5 px-3 rounded-xl border text-xs font-bold min-h-[44px] ${
+                    form.afecta_a === "capital"
+                      ? "bg-blue-600/25 border-blue-500 text-blue-200"
+                      : "bg-slate-800 border-slate-700 text-slate-400"
+                  }`}
+                >
+                  Sumar a Capital
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setForm({ ...form, afecta_a: "ganancia" })}
+                  className={`py-2.5 px-3 rounded-xl border text-xs font-bold min-h-[44px] ${
+                    form.afecta_a === "ganancia"
+                      ? "bg-emerald-600/25 border-emerald-500 text-emerald-200"
+                      : "bg-slate-800 border-slate-700 text-slate-400"
+                  }`}
+                >
+                  Sumar a Ganancia
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Selector de fondo origen en Retiro o Gasto Operativo */}
+          {["retiro", "gasto_operativo"].includes(tipoMovimiento) && (
+            <div className="space-y-1.5">
+              <label className="block text-slate-400">
+                {tipoMovimiento === "retiro"
+                  ? "¿De qué fondo quieres retirar? *"
+                  : "Descontar contablemente de *"}
+              </label>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setForm({ ...form, afecta_a: "capital" })}
+                  className={`py-2 px-3 rounded-xl border text-left min-h-[50px] ${
+                    form.afecta_a === "capital"
+                      ? "bg-blue-600/25 border-blue-500 text-blue-100"
+                      : "bg-slate-800 border-slate-700 text-slate-400"
+                  }`}
+                >
+                  <span className="block text-xs font-bold">Capital</span>
+                  <span className="block text-[10px] font-mono opacity-80">Disp: {formatUsd(capDisp)}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setForm({ ...form, afecta_a: "ganancia" })}
+                  className={`py-2 px-3 rounded-xl border text-left min-h-[50px] ${
+                    form.afecta_a === "ganancia"
+                      ? "bg-emerald-600/25 border-emerald-500 text-emerald-100"
+                      : "bg-slate-800 border-slate-700 text-slate-400"
+                  }`}
+                >
+                  <span className="block text-xs font-bold">Ganancia</span>
+                  <span className="block text-[10px] font-mono opacity-80">Disp: {formatUsd(ganDisp)}</span>
+                </button>
+              </div>
+            </div>
+          )}
+
           {requiereOrigen && (
             <div>
               <label className="block text-slate-400 mb-1">Billetera de Origen *</label>
@@ -228,10 +378,25 @@ export default function ModalMovimientoTesoreria({
                 <p className="text-slate-400">
                   Equivalente aprox. a BCV:{" "}
                   <strong className="font-mono text-emerald-300">
-                    ${(montoTotalSumado / tasaUsdBcv).toFixed(2)}
+                    ${(montoTotalSumado / tasa).toFixed(2)}
                   </strong>
                 </p>
               )}
+            </div>
+          )}
+
+          {/* Aviso en vivo de desborde automático Capital <-> Ganancia */}
+          {desbordeInfo && (
+            <div className="bg-amber-950/35 border border-amber-500/40 rounded-xl p-3 flex items-start gap-2 text-[11px] text-amber-200">
+              <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <p className="leading-relaxed">
+                <strong>Desborde automático:</strong> tu {desbordeInfo.origenNombre} disponible es{" "}
+                <strong className="font-mono">{formatUsd(desbordeInfo.disponible)}</strong>. Se descontarán{" "}
+                <strong className="font-mono">{formatUsd(desbordeInfo.desdeOrigen)}</strong> de{" "}
+                {desbordeInfo.origenNombre} y el resto (
+                <strong className="font-mono">{formatUsd(desbordeInfo.desdeOtro)}</strong>) saldrá automáticamente de{" "}
+                <strong>{desbordeInfo.otroNombre}</strong>.
+              </p>
             </div>
           )}
 
@@ -254,41 +419,21 @@ export default function ModalMovimientoTesoreria({
             </div>
           )}
 
-          {tipoMovimiento === "gasto_operativo" && (
-            <div>
-              <label className="block text-slate-400 mb-1">Descontar contablemente de *</label>
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => setForm({ ...form, afecta_a: "capital" })}
-                  className={`py-2 px-3 rounded-xl border text-xs font-semibold min-h-[44px] ${
-                    form.afecta_a === "capital"
-                      ? "bg-blue-600/25 border-blue-500 text-blue-200"
-                      : "bg-slate-800 border-slate-700 text-slate-400"
-                  }`}
-                >
-                  Capital
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setForm({ ...form, afecta_a: "ganancia" })}
-                  className={`py-2 px-3 rounded-xl border text-xs font-semibold min-h-[44px] ${
-                    form.afecta_a === "ganancia"
-                      ? "bg-emerald-600/25 border-emerald-500 text-emerald-200"
-                      : "bg-slate-800 border-slate-700 text-slate-400"
-                  }`}
-                >
-                  Ganancia
-                </button>
-              </div>
-            </div>
-          )}
-
           <div>
             <label className="block text-slate-400 mb-1">Concepto / Motivo *</label>
             <input
               type="text"
-              placeholder="Ej: Compra de bolsas de hielo / Reinversión"
+              placeholder={
+                tipoMovimiento === "inyeccion"
+                  ? "Ej: Aporte de capital / Ingreso extra"
+                  : tipoMovimiento === "retiro"
+                  ? "Ej: Compra al mayor / Retiro personal"
+                  : tipoMovimiento === "reinversion"
+                  ? direccionReinv === "capital_a_ganancia"
+                    ? "Ej: Ajuste manual Capital → Ganancia"
+                    : "Ej: Reinversión de ganancias en stock"
+                  : "Ej: Compra de bolsas de hielo / Traspaso"
+              }
               value={form.concepto}
               onChange={(e) => setForm({ ...form, concepto: e.target.value })}
               className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-white min-h-[44px]"

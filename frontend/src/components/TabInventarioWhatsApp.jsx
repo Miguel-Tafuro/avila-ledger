@@ -22,6 +22,8 @@ export default function TabInventarioWhatsApp({
   productos,
   cuentas,
   tasaUsdBcv,
+  capitalDisponibleUsd = 0,
+  gananciaDisponibleUsd = 0,
   publicidad,
   configWs,
   pagosMoviles,
@@ -898,26 +900,42 @@ export default function TabInventarioWhatsApp({
                       <button
                         type="button"
                         onClick={() => setFormReponer({ ...formReponer, afecta_a: "capital" })}
-                        className={`py-2 rounded-xl border font-semibold min-h-[40px] ${
+                        className={`py-2 px-2 rounded-xl border font-semibold min-h-[46px] text-left ${
                           formReponer.afecta_a === "capital"
                             ? "bg-blue-600/25 border-blue-500 text-blue-200"
                             : "bg-slate-800 border-slate-700 text-slate-400"
                         }`}
                       >
-                        Sale de Capital
+                        <span className="block">Sale de Capital</span>
+                        <span className="block text-[10px] font-mono opacity-80">
+                          Disp: {formatUsd(capitalDisponibleUsd)}
+                        </span>
                       </button>
                       <button
                         type="button"
                         onClick={() => setFormReponer({ ...formReponer, afecta_a: "ganancia" })}
-                        className={`py-2 rounded-xl border font-semibold min-h-[40px] ${
+                        className={`py-2 px-2 rounded-xl border font-semibold min-h-[46px] text-left ${
                           formReponer.afecta_a === "ganancia"
                             ? "bg-emerald-600/25 border-emerald-500 text-emerald-200"
                             : "bg-slate-800 border-slate-700 text-slate-400"
                         }`}
                       >
-                        Sale de Ganancia
+                        <span className="block">Sale de Ganancia</span>
+                        <span className="block text-[10px] font-mono opacity-80">
+                          Disp: {formatUsd(gananciaDisponibleUsd)}
+                        </span>
                       </button>
                     </div>
+
+                    {totalUsdEq > 0 &&
+                      ((formReponer.afecta_a === "capital" && totalUsdEq > Number(capitalDisponibleUsd || 0) + 0.005) ||
+                        (formReponer.afecta_a === "ganancia" && totalUsdEq > Number(gananciaDisponibleUsd || 0) + 0.005)) && (
+                        <div className="bg-amber-950/35 border border-amber-500/40 rounded-xl px-3 py-2 text-[11px] text-amber-200">
+                          <strong>Desborde automático:</strong> excede el saldo en{" "}
+                          {formReponer.afecta_a === "capital" ? "Capital" : "Ganancia"}; el faltante saldrá automáticamente de{" "}
+                          <strong>{formReponer.afecta_a === "capital" ? "Ganancia" : "Capital"}</strong>.
+                        </div>
+                      )}
                     <input
                       type="text"
                       placeholder="Referencia bancaria (opcional)"
